@@ -4,6 +4,22 @@ CleanApp 是一款运行于 macOS 终端的交互式软件卸载工具。它可�
 
 CleanApp 的重点不是“尽可能快地删除”，而是让卸载过程安全、透明、可确认、可扩展。
 
+## 一条命令运行（推荐）
+
+已安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 时，无需克隆仓库、创建虚拟环境或手动安装依赖：
+
+```bash
+uvx --from git+https://github.com/clawdbot502/clean-cli cleanapp doctor
+```
+
+将最后的 `doctor` 换成 `list`、`rules` 或其他子命令即可直接使用。例如，安全预演 Cursor 清理：
+
+```bash
+uvx --from git+https://github.com/clawdbot502/clean-cli cleanapp remove cursor --dry-run
+```
+
+`uvx` 会在隔离环境中运行 CleanApp，不会把它安装到全局 Python。没有安装 `uv` 时，请使用下方的手动安装流程。
+
 ## 主要功能
 
 - 扫描 `/Applications` 和 `~/Applications` 中的 macOS 应用。
@@ -59,6 +75,13 @@ python3 -m venv .venv
 如果只需要运行程序、不需要执行测试，也可以安装基础依赖：
 
 ```bash
+.venv/bin/python -m pip install -e .
+```
+
+不要跳过 Python 版本检查和 pip 升级。若旧版 pip 报错 `setup.py or setup.cfg not found`，说明它尚不支持本项目基于 `pyproject.toml` 和 Hatchling 的 editable install；确认 Python 为 3.11+ 后，重新执行：
+
+```bash
+.venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -e .
 ```
 

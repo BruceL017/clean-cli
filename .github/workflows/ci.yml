@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  one-command-quickstart:
+    name: One-command quickstart
+    runs-on: macos-14
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+
+      - name: Verify one-command quickstart
+        run: uvx --from . cleanapp --version
+
   test-and-package:
     name: Python ${{ matrix.python-version }} on macOS
     runs-on: macos-14
