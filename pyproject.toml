@@ -7,6 +7,7 @@ name = "cleanapp-cli"
 version = "0.1.0"
 description = "A safe, transparent, rule-driven macOS application uninstaller"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
   "psutil>=5.9",
@@ -24,7 +25,9 @@ cleanapp = "cleanapp.cli:app"
 [tool.hatch.build.targets.wheel]
 packages = ["cleanapp"]
 
+[tool.hatch.build.targets.sdist]
+include = ["/cleanapp", "/tests", "/README.md", "/README.zh-CN.md", "/LICENSE", "/pyproject.toml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-

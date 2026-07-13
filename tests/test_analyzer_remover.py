@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from cleanapp.analyzer import Analyzer
+from cleanapp.analyzer import Analyzer, permission_limited
 from cleanapp.models import Analysis, CleanupResult, Rule, Software, Source
 from cleanapp.remover import Remover
 
@@ -67,3 +67,10 @@ def test_unknown_npm_package_uses_detected_identifier(monkeypatch) -> None:
     Remover._remove_packages(analysis, result)
     assert commands == [["npm", "uninstall", "-g", "@vendor/example-cli"]]
     assert result.package_actions == ["npm uninstall -g @vendor/example-cli"]
+
+
+def test_permission_preflight_checks_parent(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "protected.app"
+    target.mkdir()
+    monkeypatch.setattr("cleanapp.analyzer.os.access", lambda path, mode: path != tmp_path)
+    assert permission_limited([target]) == [target]

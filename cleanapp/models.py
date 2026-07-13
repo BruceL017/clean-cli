@@ -62,6 +62,7 @@ class Analysis:
     file_count: int
     directory_count: int
     total_bytes: int
+    permission_limited_paths: list[Path] = field(default_factory=list)
 
 
 @dataclass(slots=True)

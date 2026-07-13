@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import platform
 import shutil
+import sys
 from typing import Annotated
 
 import typer
@@ -21,6 +23,14 @@ app = typer.Typer(help="Safely scan, preview, and remove macOS applications and 
 console = Console()
 
 
+def _require_macos() -> None:
+    if platform.system() != "Darwin":
+        console.print(
+            f"[red]Unsupported platform:[/] CleanApp currently supports macOS only; detected {platform.system()}."
+        )
+        raise typer.Exit(2)
+
+
 def _version(value: bool) -> None:
     if value:
         console.print(f"cleanapp {__version__}")
@@ -28,6 +38,7 @@ def _version(value: bool) -> None:
 
 
 def _scan() -> list[Software]:
+    _require_macos()
     with console.status("Scanning..."):
         return Scanner().scan()
 
@@ -121,12 +132,19 @@ def rules_command() -> None:
 @app.command("doctor")
 def doctor_command() -> None:
     """Check the local environment and optional providers."""
-    console.print(f"Platform: {platform.system()} {platform.release()}")
-    console.print(f"Rules: {len(RuleEngine().load())}")
+    is_macos = platform.system() == "Darwin"
+    python_ok = sys.version_info >= (3, 11)
+    log_parent = Path.home() / "Library/Logs/CleanApp"
+    nearest_existing = next((path for path in (log_parent, *log_parent.parents) if path.exists()), Path.home())
+    log_writable = os.access(nearest_existing, os.W_OK | os.X_OK)
+    console.print(f"{'✓' if is_macos else '✗'} Platform: {platform.system()} {platform.release()} (macOS required)")
+    console.print(f"{'✓' if python_ok else '✗'} Python: {platform.python_version()} (3.11+ required)")
+    console.print(f"{'✓' if log_writable else '✗'} Log directory: {log_parent}")
+    console.print(f"✓ Rules: {len(RuleEngine().load())}")
+    console.print("Optional package managers:")
     for command in ("brew", "npm", "pnpm", "pipx", "uv", "cargo", "go"):
-        console.print(f"{'✓' if shutil.which(command) else '-'} {command}")
+        console.print(f"  {'✓' if shutil.which(command) else '-'} {command}")
 
 
 if __name__ == "__main__":
     app()
-

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: Python ${{ matrix.python-version }} on macOS
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install project and test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e '.[dev]'
+
+      - name: Validate dependencies and source
+        run: |
+          python -m pip check
+          python -m compileall -q cleanapp tests
+
+      - name: Run tests
+        run: python -m pytest
+
+      - name: Build wheel
+        run: python -m pip wheel . --no-deps --wheel-dir dist
+
+      - name: Verify clean wheel installation
+        run: |
+          python -m venv /tmp/cleanapp-wheel-test
+          /tmp/cleanapp-wheel-test/bin/python -m pip install dist/*.whl
+          cd /tmp
+          /tmp/cleanapp-wheel-test/bin/cleanapp --version
+          /tmp/cleanapp-wheel-test/bin/cleanapp rules
+          /tmp/cleanapp-wheel-test/bin/cleanapp doctor
+          /tmp/cleanapp-wheel-test/bin/python -c 'from cleanapp.rule_engine import RuleEngine; assert len(RuleEngine().load()) == 11'

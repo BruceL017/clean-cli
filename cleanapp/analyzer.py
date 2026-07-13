@@ -52,6 +52,21 @@ def measure(paths: list[Path]) -> tuple[int, int, int]:
     return files, directories, total
 
 
+def permission_limited(paths: list[Path]) -> list[Path]:
+    """Return paths whose parent directory is not writable by this process.
+
+    Deleting a filesystem entry requires write and search permission on its
+    parent. This is a preflight hint only: macOS ACLs and privacy controls can
+    still reject an operation after this check.
+    """
+    limited: list[Path] = []
+    for path in paths:
+        parent = path.parent
+        if not os.access(parent, os.W_OK | os.X_OK):
+            limited.append(path)
+    return limited
+
+
 def matching_pids(rule: Rule | None, software: Software) -> list[int]:
     needles = [value.casefold() for value in (rule.kill if rule else [software.name]) if value]
     matched: list[int] = []
@@ -94,4 +109,13 @@ class Analyzer:
                 paths.append(safe)
         paths.sort(key=lambda value: str(value).casefold())
         files, directories, total = measure(paths)
-        return Analysis(software, rule, paths, matching_pids(rule, software), files, directories, total)
+        return Analysis(
+            software,
+            rule,
+            paths,
+            matching_pids(rule, software),
+            files,
+            directories,
+            total,
+            permission_limited(paths),
+        )

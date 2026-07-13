@@ -31,6 +31,11 @@ def show_preview(console: Console, analysis: Analysis, limit: int | None = 10) -
     console.print(f"[bold]Source:[/] {analysis.software.source_label}")
     console.print(f"[bold]Running:[/] {'Yes' if analysis.running_pids else 'No'}")
     console.print(f"[bold]Estimated:[/] {analysis.file_count} files, {analysis.directory_count} folders, {human_bytes(analysis.total_bytes)}")
+    if analysis.permission_limited_paths:
+        console.print(
+            f"[yellow]Permission notice:[/] {len(analysis.permission_limited_paths)} path(s) may require administrator access. "
+            "CleanApp will continue safely and report anything it cannot remove."
+        )
     console.print("\n[bold]Will delete:[/]")
     visible = analysis.paths if limit is None else analysis.paths[:limit]
     if not visible:
@@ -60,5 +65,11 @@ def show_result(console: Console, result: CleanupResult) -> None:
         console.print("\n[yellow]Failures:[/]")
         for failure in result.failures:
             console.print(f"- {failure}")
+        if any("permission denied" in failure.casefold() or "operation not permitted" in failure.casefold()
+               for failure in result.failures):
+            console.print(
+                "\n[yellow]Permission guidance:[/] Review the remaining paths and grant the terminal appropriate "
+                "macOS access before retrying. Do not run an unreviewed cleanup as root."
+            )
     console.print(f"\nDuration: {result.duration_seconds:.2f} sec")
     console.rule()
