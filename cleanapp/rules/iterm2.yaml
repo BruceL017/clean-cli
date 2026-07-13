@@ -1,0 +1,8 @@
+name: iTerm2
+aliases: [iTerm, iterm2]
+kill: [iTerm2]
+remove: ["/Applications/iTerm.app", "~/Library/Application Support/iTerm2"]
+cache: ["~/Library/Caches/com.googlecode.iterm2"]
+logs: ["~/Library/Logs/iTerm2"]
+packages: {cask: [iterm2]}
+

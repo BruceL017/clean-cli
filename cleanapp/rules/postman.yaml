@@ -1,0 +1,8 @@
+name: Postman
+aliases: [postman]
+kill: [Postman]
+remove: ["/Applications/Postman.app", "~/Library/Application Support/Postman"]
+cache: ["~/Library/Caches/com.postmanlabs.mac"]
+logs: ["~/Library/Logs/Postman"]
+packages: {cask: [postman]}
+

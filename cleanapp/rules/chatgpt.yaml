@@ -1,0 +1,8 @@
+name: ChatGPT
+aliases: [chatgpt]
+kill: [ChatGPT]
+remove: ["/Applications/ChatGPT.app", "~/Library/Application Support/com.openai.chat"]
+cache: ["~/Library/Caches/com.openai.chat"]
+logs: ["~/Library/Logs/com.openai.chat"]
+packages: {cask: [chatgpt]}
+

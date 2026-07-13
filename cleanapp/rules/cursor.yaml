@@ -1,0 +1,8 @@
+name: Cursor
+aliases: [cursor]
+kill: [Cursor]
+remove: ["/Applications/Cursor.app", "~/.cursor", "~/Library/Application Support/Cursor"]
+cache: ["~/Library/Caches/com.todesktop.230313mzl4w4u92"]
+logs: ["~/Library/Logs/Cursor"]
+packages: {cask: [cursor]}
+

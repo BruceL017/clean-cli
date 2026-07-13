@@ -1,0 +1,8 @@
+name: Notion
+aliases: [notion]
+kill: [Notion]
+remove: ["/Applications/Notion.app", "~/Library/Application Support/Notion"]
+cache: ["~/Library/Caches/notion.id"]
+logs: ["~/Library/Logs/Notion"]
+packages: {cask: [notion]}
+

@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+from pathlib import Path
+import platform
+import shutil
+from typing import Annotated
+
+import typer
+from rich.console import Console
+
+from . import __version__
+from .analyzer import Analyzer
+from .logging_config import configure_logging
+from .models import Software, Source
+from .reporter import show_preview, show_result, software_table
+from .remover import Remover
+from .rule_engine import RuleEngine, normalize
+from .scanner import Scanner
+
+app = typer.Typer(help="Safely scan, preview, and remove macOS applications and developer tools.", no_args_is_help=False)
+console = Console()
+
+
+def _version(value: bool) -> None:
+    if value:
+        console.print(f"cleanapp {__version__}")
+        raise typer.Exit()
+
+
+def _scan() -> list[Software]:
+    with console.status("Scanning..."):
+        return Scanner().scan()
+
+
+def _select(items: list[Software]) -> Software:
+    while True:
+        raw = typer.prompt("Select a number")
+        try:
+            index = int(raw)
+            if 1 <= index <= len(items):
+                return items[index - 1]
+        except ValueError:
+            pass
+        console.print("[red]Please enter a valid list number.[/]")
+
+
+def _confirm_and_remove(software: Software, dry_run: bool) -> None:
+    rules = RuleEngine().load()
+    rule = RuleEngine.match(software, rules)
+    analysis = Analyzer().analyze(software, rule)
+    show_preview(console, analysis)
+    if len(analysis.paths) > 10 and typer.prompt("Type 'all' to view every path, or press Enter to continue", default="", show_default=False).casefold() == "all":
+        show_preview(console, analysis, limit=None)
+    if dry_run:
+        show_result(console, Remover().remove(analysis, dry_run=True))
+        return
+    answer = typer.prompt("Confirm deletion? (Y/N)", default="N", show_default=False)
+    if answer.casefold() != "y":
+        console.print("Cancelled. Nothing was changed.")
+        raise typer.Abort()
+    show_result(console, Remover().remove(analysis))
+
+
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context,
+    version: Annotated[bool, typer.Option("--version", callback=_version, is_eager=True, help="Show version and exit.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Preview only; make no changes.")] = False,
+) -> None:
+    """Run the interactive scanner when no subcommand is supplied."""
+    configure_logging()
+    if ctx.invoked_subcommand is not None:
+        return
+    items = _scan()
+    if not items:
+        console.print("No software found.")
+        raise typer.Exit()
+    console.print(software_table(items))
+    _confirm_and_remove(_select(items), dry_run)
+
+
+@app.command("scan")
+def scan_command() -> None:
+    """Scan all supported installation sources."""
+    items = _scan()
+    console.print(software_table(items)) if items else console.print("No software found.")
+
+
+@app.command("list")
+def list_command() -> None:
+    """List detected software (alias of scan)."""
+    scan_command()
+
+
+@app.command("remove")
+def remove_command(
+    name: Annotated[str, typer.Argument(help="Software name or installed package identifier.")],
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Preview only; make no changes.")] = False,
+) -> None:
+    """Analyze and remove one detected software item."""
+    items = _scan()
+    needle = normalize(name)
+    matches = [item for item in items if needle in {normalize(item.name), *(normalize(v) for v in item.identifiers)}]
+    if not matches:
+        rules = RuleEngine().load()
+        rule = next((candidate for candidate in rules if needle in {normalize(v) for v in candidate.patterns}), None)
+        if not rule:
+            console.print(f"[red]Software not found:[/] {name}")
+            raise typer.Exit(1)
+        matches = [Software(rule.name, {Source.RULE}, {rule.slug})]
+    _confirm_and_remove(matches[0], dry_run)
+
+
+@app.command("rules")
+def rules_command() -> None:
+    """List bundled cleanup rules."""
+    for rule in RuleEngine().load():
+        console.print(f"- {rule.name} [dim]({rule.slug})[/]")
+
+
+@app.command("doctor")
+def doctor_command() -> None:
+    """Check the local environment and optional providers."""
+    console.print(f"Platform: {platform.system()} {platform.release()}")
+    console.print(f"Rules: {len(RuleEngine().load())}")
+    for command in ("brew", "npm", "pnpm", "pipx", "uv", "cargo", "go"):
+        console.print(f"{'✓' if shutil.which(command) else '-'} {command}")
+
+
+if __name__ == "__main__":
+    app()
+

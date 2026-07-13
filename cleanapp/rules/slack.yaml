@@ -1,0 +1,8 @@
+name: Slack
+aliases: [slack]
+kill: [Slack]
+remove: ["/Applications/Slack.app", "~/Library/Application Support/Slack"]
+cache: ["~/Library/Caches/com.tinyspeck.slackmacgap"]
+logs: ["~/Library/Logs/Slack"]
+packages: {cask: [slack]}
+

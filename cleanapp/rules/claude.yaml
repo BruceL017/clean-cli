@@ -1,0 +1,11 @@
+name: Claude
+aliases: [Claude Desktop, Claude Code, claude-code]
+kill: [Claude, claude]
+remove: ["/Applications/Claude.app", "~/.claude", "~/.config/claude"]
+cache: ["~/Library/Caches/com.anthropic.claudefordesktop", "~/.cache/claude"]
+logs: ["~/Library/Logs/Claude"]
+launch: ["~/Library/LaunchAgents/com.anthropic.*.plist"]
+packages:
+  cask: [claude]
+  npm: ["@anthropic-ai/claude-code"]
+

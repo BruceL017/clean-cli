@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cleanapp-cli"
+version = "0.1.0"
+description = "A safe, transparent, rule-driven macOS application uninstaller"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "psutil>=5.9",
+  "PyYAML>=6.0",
+  "rich>=13.7",
+  "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-cov>=5.0"]
+
+[project.scripts]
+cleanapp = "cleanapp.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cleanapp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+

@@ -1,0 +1,8 @@
+name: Discord
+aliases: [discord]
+kill: [Discord]
+remove: ["/Applications/Discord.app", "~/Library/Application Support/discord"]
+cache: ["~/Library/Caches/com.hnc.Discord"]
+logs: ["~/Library/Logs/Discord"]
+packages: {cask: [discord]}
+

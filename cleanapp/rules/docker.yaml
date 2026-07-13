@@ -1,0 +1,9 @@
+name: Docker
+aliases: [Docker Desktop, docker-desktop]
+kill: [Docker, com.docker]
+remove: ["/Applications/Docker.app", "~/.docker", "~/Library/Containers/com.docker.docker", "~/Library/Group Containers/group.com.docker"]
+cache: ["~/Library/Caches/com.docker.docker"]
+logs: ["~/Library/Logs/Docker Desktop"]
+launch: ["/Library/LaunchDaemons/com.docker.*.plist", "~/Library/LaunchAgents/com.docker.*.plist"]
+helpers: ["/Library/PrivilegedHelperTools/com.docker.*"]
+packages: {cask: [docker]}

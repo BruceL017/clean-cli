@@ -1,0 +1,8 @@
+name: Visual Studio Code
+aliases: [VS Code, vscode, code]
+kill: [Visual Studio Code, Code Helper]
+remove: ["/Applications/Visual Studio Code.app", "~/.vscode", "~/Library/Application Support/Code"]
+cache: ["~/Library/Caches/com.microsoft.VSCode"]
+logs: ["~/Library/Logs/Code"]
+packages: {cask: [visual-studio-code]}
+

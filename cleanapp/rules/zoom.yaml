@@ -1,0 +1,8 @@
+name: Zoom
+aliases: [zoom.us, zoom]
+kill: [zoom.us]
+remove: ["/Applications/zoom.us.app", "~/Library/Application Support/zoom.us"]
+cache: ["~/Library/Caches/us.zoom.xos"]
+logs: ["~/Library/Logs/zoom.us"]
+packages: {cask: [zoom]}
+
