@@ -389,6 +389,40 @@ def _contains_path(parent: Path, child: Path) -> bool:
     return parent != child
 
 
+def _collapse_candidates(
+    confirmed: list[ResidualCandidate],
+    review_only: list[ResidualCandidate],
+) -> tuple[list[ResidualCandidate], list[ResidualCandidate]]:
+    confirmed_paths = {candidate.path for candidate in confirmed}
+    return (
+        [
+            candidate for candidate in confirmed
+            if not any(
+                _contains_path(parent, candidate.path)
+                for parent in confirmed_paths
+            )
+        ],
+        [
+            candidate for candidate in review_only
+            if not any(
+                _contains_path(parent, candidate.path)
+                for parent in confirmed_paths
+            )
+        ],
+    )
+
+
+def _physical_directory_contains_approved_root(
+    path: Path,
+    metadata: os.stat_result,
+    roots: tuple[_ApprovedRoot, ...],
+) -> bool:
+    if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    physical = _physical(path)
+    return any(_same_or_below(root.physical, physical) for root in roots)
+
+
 def _exact_owned_path(path: Path, owned_paths: frozenset[Path]) -> bool:
     path_key = _path_key(_absolute(path))
     return any(path_key == _path_key(_absolute(owned)) for owned in owned_paths)
@@ -404,11 +438,6 @@ def _symlink_target_is_owned(path: Path, owned_paths: frozenset[Path]) -> bool:
         target = path.parent / target
     target = _absolute(target)
     return any(_same_or_below(target, _absolute(owned)) for owned in owned_paths)
-
-
-def _approved_roots(home: Path | None = None) -> tuple[Path, ...]:
-    specs = _root_specs(home or Path.home(), SYSTEM_ROOTS)
-    return tuple(alias for root in specs for alias in root.aliases)
 
 
 def is_approved_residual_path(path: Path) -> bool:
@@ -430,6 +459,15 @@ def is_approved_residual_path(path: Path) -> bool:
     if root is None:
         return False
 
+    if _contains_approved_root(candidate, roots):
+        return False
+    try:
+        metadata = candidate.lstat()
+    except OSError:
+        return False
+    if _physical_directory_contains_approved_root(candidate, metadata, roots):
+        return False
+
     if "home" in root.kinds:
         return (
             candidate.name.startswith(".")
@@ -437,7 +475,6 @@ def is_approved_residual_path(path: Path) -> bool:
                 candidate.name,
                 PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES,
             )
-            and not _contains_approved_root(candidate, roots)
         )
     if _is_excluded(candidate, root.physical, root.kinds):
         return False
@@ -516,7 +553,7 @@ class ResidualScanner:
             for path in children:
                 if _is_excluded(path, root.physical, root.kinds):
                     continue
-                if "home" in root.kinds and _contains_approved_root(path, roots):
+                if _contains_approved_root(path, roots):
                     continue
                 try:
                     metadata = path.lstat()
@@ -526,6 +563,8 @@ class ResidualScanner:
                     continue
                 evidence, confirmed = self._match(path, metadata, root.kinds, identity)
                 if evidence is None:
+                    continue
+                if _physical_directory_contains_approved_root(path, metadata, roots):
                     continue
                 candidate = ResidualCandidate(
                     path,
@@ -540,21 +579,10 @@ class ResidualScanner:
                 else:
                     result.review_only.append(candidate)
 
-        confirmed_paths = {candidate.path for candidate in result.confirmed}
-        result.confirmed = [
-            candidate for candidate in result.confirmed
-            if not any(
-                _contains_path(parent, candidate.path)
-                for parent in confirmed_paths
-            )
-        ]
-        result.review_only = [
-            candidate for candidate in result.review_only
-            if not any(
-                _contains_path(parent, candidate.path)
-                for parent in confirmed_paths
-            )
-        ]
+        result.confirmed, result.review_only = _collapse_candidates(
+            result.confirmed,
+            result.review_only,
+        )
         result.confirmed.sort(key=lambda candidate: str(candidate.path).casefold())
         result.review_only.sort(key=lambda candidate: str(candidate.path).casefold())
         result.inaccessible_roots.sort(key=lambda root: str(root).casefold())

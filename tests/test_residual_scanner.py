@@ -1,9 +1,10 @@
 from pathlib import Path
+import stat
 
 import pytest
 
 import cleanapp.residual_scanner as residual_scanner
-from cleanapp.models import ResidualIdentity, Rule, Software, Source
+from cleanapp.models import ResidualCandidate, ResidualIdentity, Rule, Software, Source
 from cleanapp.residual_scanner import (
     ResidualScanner,
     capture_identity,
@@ -723,21 +724,131 @@ def test_target_owned_hidden_home_entry_remains_eligible(tmp_path: Path) -> None
     assert {item.path for item in scan.confirmed} == {target}
 
 
-def test_parent_candidate_collapses_child_candidate(tmp_path: Path) -> None:
-    parent = tmp_path / "Library/Application Support/Example"
-    child_root = parent / "nested-root"
-    child = child_root / "com.vendor.example"
-    child.mkdir(parents=True)
-    scanner = ResidualScanner(home=tmp_path, system_roots=(child_root,))
-    identity = ResidualIdentity(
-        frozenset({"Example"}),
-        frozenset({"com.vendor.example"}),
-        frozenset(),
-        frozenset(),
-        frozenset({Source.APPLICATION}),
+def test_candidate_collapse_removes_children_of_confirmed_parent(tmp_path: Path) -> None:
+    parent_path = tmp_path / "Example"
+    child_path = parent_path / "child"
+    review_path = parent_path / "review"
+    parent = ResidualCandidate(parent_path, "parent", False, 1, 1, stat.S_IFDIR)
+    child = ResidualCandidate(child_path, "child", False, 1, 2, stat.S_IFREG)
+    review = ResidualCandidate(review_path, "review", False, 1, 3, stat.S_IFREG)
+
+    confirmed, review_only = residual_scanner._collapse_candidates(
+        [parent, child],
+        [review],
     )
-    scan = scanner.scan(identity)
-    assert {item.path for item in scan.confirmed} == {parent}
+
+    assert confirmed == [parent]
+    assert review_only == []
+
+
+def test_shared_byhost_root_is_never_a_candidate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    byhost = tmp_path / "Library/Preferences/ByHost"
+    byhost.mkdir(parents=True)
+    app = tmp_path / "Applications/ByHost.app"
+    write_bundle(
+        app,
+        CFBundleIdentifier="com.vendor.byhost",
+        CFBundleName="ByHost",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    identity = capture_identity(
+        Software("ByHost", {Source.APPLICATION}, {"ByHost"}, {app}),
+        None,
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert byhost not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+    assert not is_approved_residual_path(byhost)
+
+
+def test_candidate_containing_nested_non_home_xdg_root_is_rejected(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_root = tmp_path / "config"
+    candidate = config_root / "vendor"
+    data_root = candidate / "data"
+    data_root.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_root))
+
+    scan = ResidualScanner(home=tmp_path / "home", system_roots=()).scan(
+        package_identity("vendor")
+    )
+
+    assert candidate not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+    assert not is_approved_residual_path(candidate)
+
+
+def test_regular_directory_containing_physical_root_alias_is_rejected(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_root = tmp_path / "config"
+    candidate = config_root / "example"
+    physical_data_root = candidate / "data"
+    physical_data_root.mkdir(parents=True)
+    data_alias = tmp_path / "data-alias"
+    data_alias.symlink_to(physical_data_root, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_alias))
+
+    scan = ResidualScanner(home=tmp_path / "home", system_roots=()).scan(
+        package_identity("example")
+    )
+
+    assert candidate not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+    assert not is_approved_residual_path(candidate)
+
+
+def test_final_symlink_to_approved_physical_root_remains_unlinkable(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_root = tmp_path / "config"
+    config_root.mkdir()
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    candidate = config_root / "example"
+    candidate.symlink_to(data_root, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_root))
+
+    scan = ResidualScanner(home=tmp_path / "home", system_roots=()).scan(
+        package_identity("example")
+    )
+
+    assert {item.path for item in scan.confirmed} == {candidate}
+    assert is_approved_residual_path(candidate)
+
+
+def test_deletion_boundary_rejects_candidate_lstat_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_root = tmp_path / "config"
+    candidate = config_root / "example"
+    candidate.parent.mkdir()
+    candidate.write_text("example", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+    original = Path.lstat
+
+    def failing_lstat(path: Path):
+        if path == candidate:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+
+    assert not is_approved_residual_path(candidate)
 
 
 def test_system_candidate_is_marked_admin_scoped(tmp_path: Path) -> None:
@@ -1122,6 +1233,7 @@ def test_approved_residual_path_preserves_excluded_and_managed_entries(
     monkeypatch,
 ) -> None:
     cache = tmp_path / "custom-cache"
+    (tmp_path / ".example").mkdir()
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
 
