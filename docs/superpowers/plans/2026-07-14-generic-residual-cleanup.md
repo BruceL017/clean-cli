@@ -449,18 +449,22 @@ def test_shared_package_stores_are_excluded(tmp_path: Path, relative: str) -> No
     assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
 
 
-def test_parent_candidate_collapses_child_candidate(tmp_path: Path) -> None:
-    parent = tmp_path / "Library/Application Support/Example"
-    child_root = parent / "nested-root"
-    child = child_root / "com.vendor.example"
-    child.mkdir(parents=True)
-    scanner = ResidualScanner(home=tmp_path, system_roots=(child_root,))
-    identity = ResidualIdentity(
-        frozenset({"Example"}), frozenset({"com.vendor.example"}),
-        frozenset(), frozenset(), frozenset({Source.APPLICATION}),
+def test_candidate_collapse_removes_children_of_confirmed_parent(tmp_path: Path) -> None:
+    parent_path = tmp_path / "Example"
+    parent = ResidualCandidate(
+        parent_path, "parent", False, 1, 1, stat.S_IFDIR,
     )
-    scan = scanner.scan(identity)
-    assert {item.path for item in scan.confirmed} == {parent}
+    child = ResidualCandidate(
+        parent_path / "child", "child", False, 1, 2, stat.S_IFREG,
+    )
+    review = ResidualCandidate(
+        parent_path / "review", "review", False, 1, 3, stat.S_IFREG,
+    )
+
+    confirmed, review_only = _collapse_candidates([parent, child], [review])
+
+    assert confirmed == [parent]
+    assert review_only == []
 
 
 def test_system_candidate_is_marked_admin_scoped(tmp_path: Path) -> None:
