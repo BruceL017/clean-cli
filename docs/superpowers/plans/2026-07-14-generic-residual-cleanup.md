@@ -527,7 +527,7 @@ PLATFORM_MANAGED_ROOT_NAMES = {"Extensions", "Spotlight"}
 
 Apply these rules:
 
-- Names whose normalized alphanumeric form is shorter than four characters are review-only even if exact.
+- Names whose normalized alphanumeric form is shorter than four characters are review-only when the short name is the only ownership signal; an exact full application name with a separate bundle/package identity remains confirmed.
 - Display-name-only and direct-home-dotfile matches are review-only without a bundle/package second signal.
 - `Group Containers` and platform-managed roots are review-only, never confirmed.
 - Protected and shared entries are excluded entirely.
