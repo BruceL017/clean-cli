@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+import cleanapp.residual_scanner as residual_scanner
 from cleanapp.models import ResidualIdentity, Rule, Software, Source
 from cleanapp.residual_scanner import (
     ResidualScanner,
@@ -409,6 +410,72 @@ def test_protected_home_entries_are_excluded(tmp_path: Path, name: str) -> None:
     assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
 
 
+@pytest.mark.parametrize("name", (".local", ".LOCAL", ".config", ".CACHE"))
+def test_home_entries_that_are_or_contain_approved_roots_are_excluded(
+    tmp_path: Path,
+    monkeypatch,
+    name: str,
+) -> None:
+    target = tmp_path / name
+    target.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app_name = name.removeprefix(".")
+    app = tmp_path / "Applications" / f"{app_name}.app"
+    write_bundle(
+        app,
+        CFBundleIdentifier=f"com.vendor.{app_name.casefold()}",
+        CFBundleName=app_name,
+    )
+    identity = capture_identity(
+        Software(app_name, {Source.APPLICATION}, {app_name}, {app}),
+        None,
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+    assert not is_approved_residual_path(target)
+
+
+def test_home_entry_containing_custom_xdg_root_is_excluded(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    parent = tmp_path / ".vendor"
+    configured = parent / "config"
+    configured.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(configured))
+    identity = ResidualIdentity(
+        frozenset({"Vendor"}),
+        frozenset({"com.example.vendor"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert parent not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+    assert not is_approved_residual_path(parent)
+
+
+def test_target_owned_hidden_home_entry_remains_eligible(tmp_path: Path) -> None:
+    target = tmp_path / ".example"
+    target.mkdir()
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert {item.path for item in scan.confirmed} == {target}
+
+
 def test_parent_candidate_collapses_child_candidate(tmp_path: Path) -> None:
     parent = tmp_path / "Library/Application Support/Example"
     child_root = parent / "nested-root"
@@ -559,6 +626,29 @@ def test_xdg_collision_preserves_system_scope(tmp_path: Path, monkeypatch) -> No
     assert scan.confirmed[0].system_level is True
 
 
+def test_xdg_symlink_alias_preserves_system_scope_and_deduplicates(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    system_root = tmp_path / "Library/LaunchAgents"
+    target = system_root / "com.quora.poe.electron.plist"
+    target.parent.mkdir(parents=True)
+    target.write_text("label", encoding="utf-8")
+    alias = tmp_path / "xdg-config"
+    alias.symlink_to(system_root, target_is_directory=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+
+    scan = ResidualScanner(
+        home=tmp_path / "home",
+        system_roots=(system_root,),
+    ).scan(poe_identity())
+
+    candidates = [*scan.confirmed, *scan.review_only]
+    assert len(candidates) == 1
+    assert candidates[0].system_level is True
+    assert candidates[0].path.parent.resolve() == system_root.resolve()
+
+
 def test_xdg_collision_preserves_platform_managed_review_only(
     tmp_path: Path,
     monkeypatch,
@@ -576,6 +666,50 @@ def test_xdg_collision_preserves_platform_managed_review_only(
     assert not scan.confirmed
     assert {item.path for item in scan.review_only} == {target}
     assert scan.review_only[0].system_level is True
+
+
+def test_xdg_symlink_alias_preserves_platform_managed_review_only(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    extension_root = tmp_path / "Library/Extensions"
+    target = extension_root / "com.quora.poe.electron"
+    target.mkdir(parents=True)
+    alias = tmp_path / "xdg-config"
+    alias.symlink_to(extension_root, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+    monkeypatch.setattr(residual_scanner, "SYSTEM_ROOTS", (extension_root,))
+
+    scan = ResidualScanner(
+        home=tmp_path / "home",
+        system_roots=(extension_root,),
+    ).scan(poe_identity())
+
+    assert not scan.confirmed
+    assert len(scan.review_only) == 1
+    assert scan.review_only[0].system_level is True
+    assert not is_approved_residual_path(scan.review_only[0].path)
+
+
+def test_xdg_symlink_alias_preserves_group_container_review_only(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    group_root = home / "Library/Group Containers"
+    target = group_root / "com.quora.poe.electron"
+    target.mkdir(parents=True)
+    alias = tmp_path / "xdg-config"
+    alias.symlink_to(group_root, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+
+    scan = ResidualScanner(home=home, system_roots=()).scan(poe_identity())
+
+    assert not scan.confirmed
+    assert len(scan.review_only) == 1
+    assert not is_approved_residual_path(scan.review_only[0].path)
 
 
 def test_xdg_config_cache_collision_preserves_cache_exclusions(
@@ -598,6 +732,78 @@ def test_xdg_config_cache_collision_preserves_cache_exclusions(
     scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
 
     assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_xdg_symlink_alias_preserves_cache_exclusions(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    cache_root = tmp_path / "cache"
+    target = cache_root / "uv"
+    target.mkdir(parents=True)
+    alias = tmp_path / "xdg-config"
+    alias.symlink_to(cache_root, target_is_directory=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_root))
+    identity = ResidualIdentity(
+        frozenset({"uv"}),
+        frozenset(),
+        frozenset({"uv"}),
+        frozenset(),
+        frozenset({Source.UV}),
+    )
+
+    scan = ResidualScanner(home=tmp_path / "home", system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_multiple_xdg_aliases_to_one_physical_root_produce_one_candidate(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    physical_root = tmp_path / "shared"
+    target = physical_root / "example"
+    target.mkdir(parents=True)
+    config_alias = tmp_path / "config-link"
+    data_alias = tmp_path / "data-link"
+    config_alias.symlink_to(physical_root, target_is_directory=True)
+    data_alias.symlink_to(physical_root, target_is_directory=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_alias))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_alias))
+
+    scan = ResidualScanner(home=tmp_path / "home", system_roots=()).scan(
+        package_identity("example")
+    )
+
+    assert len(scan.confirmed) == 1
+    assert scan.confirmed[0].path.parent.resolve() == physical_root.resolve()
+
+
+def test_xdg_root_resolving_under_usr_is_never_scanned_or_approved(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    alias = tmp_path / "xdg-config"
+    alias.symlink_to("/usr", target_is_directory=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+    visited: list[Path] = []
+    original = Path.iterdir
+
+    def tracking_iterdir(path: Path):
+        visited.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", tracking_iterdir)
+
+    ResidualScanner(home=tmp_path / "home", system_roots=()).scan(
+        package_identity("example")
+    )
+
+    assert alias not in visited
+    assert Path("/usr") not in visited
+    assert not is_approved_residual_path(alias / "example")
 
 
 def test_running_pids_match_exact_and_distinctive_substrings(monkeypatch, tmp_path: Path) -> None:

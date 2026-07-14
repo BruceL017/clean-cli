@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import plistlib
@@ -81,6 +82,9 @@ PLATFORM_MANAGED_SYSTEM_SUFFIXES = (
     "/Spotlight",
 )
 PROTECTED_HOME_ENTRIES = {
+    ".local",
+    ".config",
+    ".cache",
     ".zshrc",
     ".bashrc",
     ".bash_profile",
@@ -95,6 +99,109 @@ SHARED_HOME_ENTRIES = {".cargo", ".npm", ".pnpm-store", ".rustup", "go"}
 SHARED_CACHE_ENTRIES = {"cargo", "go-build", "npm", "pip", "pnpm", "uv"}
 SHARED_LIBRARY_CACHE_ENTRIES = {"Homebrew"}
 PLATFORM_MANAGED_ROOT_NAMES = {"Extensions", "Spotlight"}
+
+
+@dataclass(frozen=True, slots=True)
+class _ApprovedRoot:
+    display: Path
+    physical: Path
+    aliases: frozenset[Path]
+    system_level: bool
+    kinds: frozenset[str]
+
+
+def _absolute(path: Path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _path_key(path: Path) -> str:
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def _same_or_below(path: Path, root: Path) -> bool:
+    path_parts = tuple(
+        unicodedata.normalize("NFC", part).casefold() for part in path.parts
+    )
+    root_parts = tuple(
+        unicodedata.normalize("NFC", part).casefold() for part in root.parts
+    )
+    return path_parts[:len(root_parts)] == root_parts
+
+
+def _physical(path: Path) -> Path:
+    return Path(os.path.realpath(_absolute(path)))
+
+
+def _is_system_protected_root(path: Path) -> bool:
+    return _same_or_below(path, Path("/System")) or _same_or_below(path, Path("/usr"))
+
+
+def _name_in(name: str, values: set[str]) -> bool:
+    normalized = unicodedata.normalize("NFC", name).casefold()
+    return normalized in {
+        unicodedata.normalize("NFC", value).casefold() for value in values
+    }
+
+
+def _root_specs(
+    home: Path,
+    system_roots: tuple[Path, ...],
+) -> tuple[_ApprovedRoot, ...]:
+    roots: list[tuple[Path, bool, str]] = [
+        (home / "Library" / relative, False, f"library:{relative}")
+        for relative in USER_LIBRARY_ROOTS
+    ]
+    for variable, default in XDG_ROOTS.items():
+        configured = os.environ.get(variable)
+        root = Path(configured).expanduser() if configured else home / default
+        roots.append((root, False, f"xdg:{variable}"))
+    roots.extend((
+        (home / ".local/bin", False, "local-bin"),
+        (home, False, "home"),
+    ))
+    roots.extend((root, True, "system") for root in system_roots)
+
+    merged: dict[str, tuple[Path, Path, set[Path], bool, set[str]]] = {}
+    order: list[str] = []
+    for root, system_level, kind in roots:
+        lexical = _absolute(root)
+        physical = _physical(lexical)
+        if _is_system_protected_root(physical):
+            continue
+        key = _path_key(physical)
+        current = merged.get(key)
+        if current is None:
+            merged[key] = (lexical, physical, {lexical}, system_level, {kind})
+            order.append(key)
+            continue
+        display, canonical, aliases, current_system_level, kinds = current
+        aliases.add(lexical)
+        kinds.add(kind)
+        merged[key] = (
+            display,
+            canonical,
+            aliases,
+            current_system_level or system_level,
+            kinds,
+        )
+    return tuple(
+        _ApprovedRoot(
+            merged[key][0],
+            merged[key][1],
+            frozenset(merged[key][2]),
+            merged[key][3],
+            frozenset(merged[key][4]),
+        )
+        for key in order
+    )
+
+
+def _contains_approved_root(path: Path, roots: tuple[_ApprovedRoot, ...]) -> bool:
+    return any(
+        _same_or_below(alias, path)
+        for root in roots
+        for alias in root.aliases
+    )
 
 
 def _bundle_paths(software: Software, rule: Rule | None) -> set[Path]:
@@ -171,10 +278,13 @@ def _is_platform_managed(root: Path, kinds: frozenset[str]) -> bool:
         return True
     if "system" not in kinds:
         return False
-    if root.name in PLATFORM_MANAGED_ROOT_NAMES:
+    if _name_in(root.name, PLATFORM_MANAGED_ROOT_NAMES):
         return True
-    root_text = str(root)
-    return any(root_text.endswith(suffix) for suffix in PLATFORM_MANAGED_SYSTEM_SUFFIXES)
+    root_text = unicodedata.normalize("NFC", str(root)).casefold()
+    return any(
+        root_text.endswith(unicodedata.normalize("NFC", suffix).casefold())
+        for suffix in PLATFORM_MANAGED_SYSTEM_SUFFIXES
+    )
 
 
 def _normalized_alphanumeric(value: str) -> str:
@@ -193,19 +303,19 @@ def _is_cache_root(root: Path, kinds: frozenset[str]) -> bool:
     return (
         "xdg:XDG_CACHE_HOME" in kinds
         or "library:Caches" in kinds
-        or ("system" in kinds and root.name == "Caches")
+        or ("system" in kinds and root.name.casefold() == "caches")
     )
 
 
 def _is_excluded(path: Path, root: Path, kinds: frozenset[str]) -> bool:
     if (
         "home" in kinds
-        and path.name in PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES
+        and _name_in(path.name, PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES)
     ):
         return True
     if (
         _is_cache_root(root, kinds)
-        and path.name in SHARED_CACHE_ENTRIES | SHARED_LIBRARY_CACHE_ENTRIES
+        and _name_in(path.name, SHARED_CACHE_ENTRIES | SHARED_LIBRARY_CACHE_ENTRIES)
     ):
         return True
     return False
@@ -220,53 +330,41 @@ def _contains_path(parent: Path, child: Path) -> bool:
 
 
 def _approved_roots(home: Path | None = None) -> tuple[Path, ...]:
-    current_home = home or Path.home()
-    roots = [current_home / "Library" / relative for relative in USER_LIBRARY_ROOTS]
-    for variable, default in XDG_ROOTS.items():
-        configured = os.environ.get(variable)
-        roots.append(Path(configured).expanduser() if configured else current_home / default)
-    roots.extend((current_home / ".local/bin", current_home, *SYSTEM_ROOTS))
-    return tuple(dict.fromkeys(Path(os.path.abspath(str(root))) for root in roots))
+    specs = _root_specs(home or Path.home(), SYSTEM_ROOTS)
+    return tuple(alias for root in specs for alias in root.aliases)
 
 
 def is_approved_residual_path(path: Path) -> bool:
     """Return whether *path* is exactly one level below an approved scan root."""
-    candidate = Path(os.path.abspath(os.path.expanduser(str(path))))
-    roots = _approved_roots()
-    if candidate in roots or candidate.parent not in roots:
+    candidate = _absolute(path)
+    home = _absolute(Path.home())
+    roots = _root_specs(home, SYSTEM_ROOTS)
+    parent_key = _path_key(candidate.parent)
+    physical_parent_key = _path_key(_physical(candidate.parent))
+    root = next(
+        (
+            item
+            for item in roots
+            if physical_parent_key == _path_key(item.physical)
+            and any(parent_key == _path_key(alias) for alias in item.aliases)
+        ),
+        None,
+    )
+    if root is None:
         return False
 
-    home = Path(os.path.abspath(str(Path.home())))
-    if candidate.parent == home:
+    if "home" in root.kinds:
         return (
             candidate.name.startswith(".")
-            and candidate.name not in PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES
+            and not _name_in(
+                candidate.name,
+                PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES,
+            )
+            and not _contains_approved_root(candidate, roots)
         )
-    configured_cache = os.environ.get("XDG_CACHE_HOME")
-    cache_root = (
-        Path(configured_cache).expanduser()
-        if configured_cache
-        else home / XDG_ROOTS["XDG_CACHE_HOME"]
-    )
-    cache_root = Path(os.path.abspath(str(cache_root)))
-    default_cache_roots = {
-        cache_root,
-        home / "Library/Caches",
-        Path("/Library/Caches"),
-    }
-    if (
-        candidate.parent in default_cache_roots
-        and candidate.name in SHARED_CACHE_ENTRIES | SHARED_LIBRARY_CACHE_ENTRIES
-    ):
+    if _is_excluded(candidate, root.physical, root.kinds):
         return False
-    if candidate.parent.is_relative_to(home / "Library"):
-        relative = str(candidate.parent.relative_to(home / "Library"))
-        if relative in PLATFORM_MANAGED_USER_ROOTS:
-            return False
-    if candidate.parent in SYSTEM_ROOTS and _is_platform_managed(
-        candidate.parent,
-        frozenset({"system"}),
-    ):
+    if _is_platform_managed(root.physical, root.kinds):
         return False
     return True
 
@@ -322,71 +420,45 @@ class ResidualScanner:
         self.home = home or Path.home()
         self.system_roots = SYSTEM_ROOTS if system_roots is None else system_roots
 
-    def _roots(self) -> tuple[tuple[Path, bool, frozenset[str]], ...]:
-        roots: list[tuple[Path, bool, str]] = [
-            (self.home / "Library" / relative, False, f"library:{relative}")
-            for relative in USER_LIBRARY_ROOTS
-        ]
-        for variable, default in XDG_ROOTS.items():
-            configured = os.environ.get(variable)
-            root = Path(configured).expanduser() if configured else self.home / default
-            roots.append((root, False, f"xdg:{variable}"))
-        roots.extend((
-            (self.home / ".local/bin", False, "local-bin"),
-            (self.home, False, "home"),
-        ))
-        roots.extend((root, True, "system") for root in self.system_roots)
-
-        merged: dict[Path, tuple[bool, set[str]]] = {}
-        order: list[Path] = []
-        for root, system_level, kind in roots:
-            root = Path(os.path.abspath(os.path.expanduser(str(root))))
-            current = merged.get(root)
-            if current is None:
-                merged[root] = (system_level, {kind})
-                order.append(root)
-                continue
-            current_system_level, kinds = current
-            kinds.add(kind)
-            merged[root] = (current_system_level or system_level, kinds)
-        return tuple(
-            (root, merged[root][0], frozenset(merged[root][1]))
-            for root in order
-        )
+    def _roots(self) -> tuple[_ApprovedRoot, ...]:
+        return _root_specs(self.home, self.system_roots)
 
     def scan(self, identity: ResidualIdentity) -> ResidualScan:
         result = ResidualScan()
-        for root, system_level, kinds in self._roots():
+        roots = self._roots()
+        for root in roots:
             try:
-                children = list(root.iterdir())
+                children = list(root.display.iterdir())
             except FileNotFoundError:
                 continue
             except OSError:
-                if root not in result.inaccessible_roots:
-                    result.inaccessible_roots.append(root)
+                if root.display not in result.inaccessible_roots:
+                    result.inaccessible_roots.append(root.display)
                 continue
 
             for path in children:
-                if _is_excluded(path, root, kinds):
+                if _is_excluded(path, root.physical, root.kinds):
+                    continue
+                if "home" in root.kinds and _contains_approved_root(path, roots):
                     continue
                 try:
                     metadata = path.lstat()
                 except OSError:
-                    if root not in result.inaccessible_roots:
-                        result.inaccessible_roots.append(root)
+                    if root.display not in result.inaccessible_roots:
+                        result.inaccessible_roots.append(root.display)
                     continue
-                evidence, confirmed = self._match(path, metadata, kinds, identity)
+                evidence, confirmed = self._match(path, metadata, root.kinds, identity)
                 if evidence is None:
                     continue
                 candidate = ResidualCandidate(
                     path,
                     evidence,
-                    system_level,
+                    root.system_level,
                     metadata.st_dev,
                     metadata.st_ino,
                     stat.S_IFMT(metadata.st_mode),
                 )
-                if confirmed and not _is_platform_managed(root, kinds):
+                if confirmed and not _is_platform_managed(root.physical, root.kinds):
                     result.confirmed.append(candidate)
                 else:
                     result.review_only.append(candidate)
