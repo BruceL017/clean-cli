@@ -33,7 +33,9 @@ class RemoveHarness:
     primary_calls: list[bool] = field(default_factory=list)
     residual_calls: list[list[ResidualCandidate]] = field(default_factory=list)
     shown_scans: list[tuple[str, ResidualScan]] = field(default_factory=list)
-    verification_calls: list[tuple[CleanupResult, CleanupResult | None, ResidualScan]] = field(default_factory=list)
+    verification_calls: list[
+        tuple[str, CleanupResult, CleanupResult | None, ResidualScan, list[Path]]
+    ] = field(default_factory=list)
     scan_calls: int = 0
 
 
@@ -91,15 +93,18 @@ def install_remove_harness(
             return harness.primary_result
 
         def remove_residuals(self, name, candidates):
-            harness.events.append("residual")
+            harness.events.append("residual deletion")
             harness.residual_calls.append(list(candidates))
             return harness.residual_result
 
     class FakeResidualScanner:
         def scan(self, captured_identity):
             assert captured_identity is harness.identity
-            harness.events.append("scan")
             index = harness.scan_calls
+            if harness.primary_calls == [True]:
+                harness.events.append("current scan")
+            else:
+                harness.events.append(f"scan #{index + 2}")
             harness.scan_calls += 1
             return harness.scans[index]
 
@@ -109,6 +114,10 @@ def install_remove_harness(
         return harness.identity
 
     def fake_show_residual_scan(output_console, scan, heading):
+        if heading == "Residual scan #2":
+            harness.events.append("display scan #2")
+        else:
+            harness.events.append("display current scan")
         harness.shown_scans.append((heading, scan))
 
     def fake_show_verification_result(
@@ -119,7 +128,10 @@ def install_remove_harness(
         verification,
         original_remaining,
     ):
-        harness.verification_calls.append((primary, residual, verification))
+        harness.events.append("renderer")
+        harness.verification_calls.append(
+            (name, primary, residual, verification, list(original_remaining))
+        )
 
     monkeypatch.setattr(cli, "RuleEngine", FakeRuleEngine)
     monkeypatch.setattr(cli, "Analyzer", FakeAnalyzer)
@@ -233,7 +245,16 @@ def test_real_remove_preserves_residuals_when_second_answer_is_not_y(
     assert result.exit_code == 0
     assert harness.scan_calls == 2
     assert harness.residual_calls == []
-    assert harness.verification_calls[0][2] is scan_two
+    assert harness.verification_calls[0][3] is scan_two
+    assert harness.events == [
+        "capture",
+        "analyze",
+        "primary",
+        "scan #2",
+        "display scan #2",
+        "scan #3",
+        "renderer",
+    ]
 
 
 def test_residual_remove_receives_confirmed_candidates_only(
@@ -254,6 +275,44 @@ def test_residual_remove_receives_confirmed_candidates_only(
     assert result.exit_code == 0
     assert harness.residual_calls == [[confirmed]]
     assert review_only not in harness.residual_calls[0]
+
+
+def test_real_remove_records_complete_order_and_final_renderer_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    surviving_original = tmp_path / "Example.app"
+    surviving_original.mkdir()
+    scan_two = scan_with_candidate()
+    verification = ResidualScan()
+    harness = install_remove_harness(
+        monkeypatch,
+        scans=[scan_two, verification],
+        analysis_paths=[surviving_original],
+    )
+
+    result = runner.invoke(app, ["remove", "example"], input="y\ny\n")
+
+    assert result.exit_code == 0
+    assert harness.events == [
+        "capture",
+        "analyze",
+        "primary",
+        "scan #2",
+        "display scan #2",
+        "residual deletion",
+        "scan #3",
+        "renderer",
+    ]
+    assert harness.verification_calls == [
+        (
+            harness.software.name,
+            harness.primary_result,
+            harness.residual_result,
+            verification,
+            [surviving_original],
+        )
+    ]
 
 
 def test_real_remove_skips_second_prompt_without_confirmed_candidates(
@@ -288,7 +347,9 @@ def test_scan_three_runs_after_primary_cleanup_warnings(
 
     assert result.exit_code == 0
     assert harness.scan_calls == 2
-    assert harness.verification_calls == [(primary_result, None, verification)]
+    assert harness.verification_calls == [
+        (harness.software.name, primary_result, None, verification, []),
+    ]
 
 
 def test_scan_three_runs_after_partial_residual_failure(
@@ -307,7 +368,13 @@ def test_scan_three_runs_after_partial_residual_failure(
     assert result.exit_code == 0
     assert harness.scan_calls == 2
     assert harness.verification_calls == [
-        (harness.primary_result, residual_result, verification),
+        (
+            harness.software.name,
+            harness.primary_result,
+            residual_result,
+            verification,
+            [],
+        ),
     ]
 
 
@@ -334,7 +401,13 @@ def test_dry_run_has_one_current_scan_no_mutation_and_no_residual_prompt(
     result = runner.invoke(app, ["remove", "example", "--dry-run"])
 
     assert result.exit_code == 0
-    assert harness.events == ["capture", "analyze", "primary", "scan"]
+    assert harness.events == [
+        "capture",
+        "analyze",
+        "primary",
+        "current scan",
+        "display current scan",
+    ]
     assert harness.primary_calls == [True]
     assert harness.scan_calls == 1
     assert harness.residual_calls == []
