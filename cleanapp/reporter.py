@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from rich.console import Console
 from rich.table import Table
 
-from .models import Analysis, CleanupResult, Software
+from .analyzer import measure, permission_limited
+from .models import Analysis, CleanupResult, ResidualCandidate, ResidualScan, Software
 
 
 def human_bytes(value: int) -> str:
@@ -44,6 +47,124 @@ def show_preview(console: Console, analysis: Analysis, limit: int | None = 10) -
         console.print(f"{index}. {path}")
     if limit is not None and len(analysis.paths) > limit:
         console.print(f"\n[dim]... {len(analysis.paths) - limit} more (type 'all' to view all)[/]")
+
+
+def _show_candidates(console: Console, candidates: list[ResidualCandidate]) -> None:
+    if not candidates:
+        console.print("[dim]None[/]")
+        return
+    for candidate in candidates:
+        try:
+            files, directories, size = measure([candidate.path])
+            measurement = f"{human_bytes(size)}, {files} files, {directories} folders"
+        except OSError:
+            measurement = "unknown size, unknown file/folder counts"
+        scope = "[admin]" if candidate.system_level else "[user]"
+        permission = "limited" if permission_limited([candidate.path]) else "available"
+        console.print(
+            f"- {scope} {measurement}, permission: {permission} — {candidate.path}",
+            markup=False,
+        )
+        console.print(f"  Evidence: {candidate.evidence}", markup=False)
+
+
+def show_residual_scan(console: Console, scan: ResidualScan, heading: str) -> None:
+    console.print(f"\n[bold]{heading}[/]")
+    console.print("\n[bold]Confirmed deletable:[/]")
+    _show_candidates(console, scan.confirmed)
+    console.print("\n[bold]Review only (will NOT be deleted by Y):[/]")
+    _show_candidates(console, scan.review_only)
+    console.print("\n[bold]Unverified:[/]")
+    if not scan.inaccessible_roots:
+        console.print("[dim]None[/]")
+    for root in scan.inaccessible_roots:
+        console.print(f"- {root} — permission denied or unreadable")
+
+
+def _show_paths(console: Console, paths: list[Path]) -> None:
+    if not paths:
+        console.print("[dim]None[/]")
+        return
+    for path in paths:
+        console.print(f"- {path}")
+
+
+def _show_failures(console: Console, failures: list[str]) -> None:
+    if not failures:
+        console.print("[dim]None[/]")
+        return
+    for failure in failures:
+        console.print(f"- {failure}")
+
+
+def show_verification_result(
+    console: Console,
+    name: str,
+    primary: CleanupResult,
+    residual: CleanupResult | None,
+    verification: ResidualScan,
+    original_remaining: list[Path],
+) -> None:
+    console.rule()
+    console.print(f"[bold]{name} verification result[/]")
+
+    console.print("\n[bold]Primary cleanup failures:[/]")
+    _show_failures(console, primary.failures)
+    console.print("\n[bold]Residual cleanup failures:[/]")
+    residual_failures = residual.failures if residual else []
+    _show_failures(console, residual_failures)
+
+    console.print("\n[bold]Confirmed residual paths:[/]")
+    _show_candidates(console, verification.confirmed)
+    console.print("\n[bold]Manual-review paths:[/]")
+    _show_candidates(console, verification.review_only)
+    console.print("\n[bold]Inaccessible roots:[/]")
+    _show_paths(console, verification.inaccessible_roots)
+    console.print("\n[bold]Original planned paths still present:[/]")
+    _show_paths(console, original_remaining)
+    console.print("\n[bold]Running PIDs:[/]")
+    if verification.running_pids:
+        for pid in verification.running_pids:
+            console.print(f"- {pid}")
+    else:
+        console.print("[dim]None[/]")
+
+    failures_remain = bool(primary.failures or residual_failures)
+    only_review_remains = bool(verification.review_only) and not any((
+        verification.confirmed,
+        verification.inaccessible_roots,
+        original_remaining,
+        verification.running_pids,
+        failures_remain,
+    ))
+    no_remaining_dimensions = not any((
+        verification.confirmed,
+        verification.review_only,
+        verification.inaccessible_roots,
+        original_remaining,
+        verification.running_pids,
+        failures_remain,
+    ))
+
+    console.print("\n[bold]Verification status:[/]")
+    if no_remaining_dimensions:
+        console.print("No confirmed residuals remain in the supported, successfully scanned locations.")
+    elif only_review_remains:
+        console.print("All confirmed residuals were removed, but manual-review items remain.")
+    else:
+        if verification.confirmed:
+            console.print("Confirmed residual paths remain.")
+        if verification.review_only:
+            console.print("Manual-review items remain.")
+        if verification.inaccessible_roots:
+            console.print("Verification scan was incomplete because some roots were inaccessible.")
+        if original_remaining:
+            console.print("Original planned paths remain.")
+        if verification.running_pids:
+            console.print("Related processes are still running.")
+        if failures_remain:
+            console.print("Cleanup failures remain; review the failure groups above.")
+    console.rule()
 
 
 def show_result(console: Console, result: CleanupResult) -> None:
