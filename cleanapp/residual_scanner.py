@@ -23,6 +23,13 @@ PACKAGE_SOURCES = {
     Source.CARGO,
 }
 
+EMBEDDED_BUNDLE_ROOTS = (
+    ("Contents/Frameworks", ".app"),
+    ("Contents/XPCServices", ".xpc"),
+    ("Contents/PlugIns", ".appex"),
+    ("Contents/Library/LoginItems", ".app"),
+)
+
 USER_LIBRARY_ROOTS = (
     "Application Support",
     "Caches",
@@ -212,33 +219,85 @@ def _bundle_paths(software: Software, rule: Rule | None) -> set[Path]:
     return {path for path in paths if path.suffix.casefold() == ".app" and path.is_dir()}
 
 
+def _read_bundle_info(info_path: Path) -> dict[object, object] | None:
+    try:
+        payload = plistlib.loads(info_path.read_bytes())
+    except (OSError, plistlib.InvalidFileException):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _bundle_id(payload: dict[object, object]) -> str | None:
+    value = payload.get("CFBundleIdentifier")
+    return value if isinstance(value, str) and value else None
+
+
+def _is_linked_bundle_id(bundle_id: str, main_bundle_id: str) -> bool:
+    return bundle_id == main_bundle_id or any(
+        bundle_id.startswith(main_bundle_id + boundary)
+        for boundary in (".", "-", "_")
+    )
+
+
+def _add_bundle_metadata(
+    payload: dict[object, object],
+    names: set[str],
+    executables: set[str],
+    bundle_ids: set[str],
+) -> None:
+    bundle_id = _bundle_id(payload)
+    if bundle_id:
+        bundle_ids.add(bundle_id)
+    for key in ("CFBundleName", "CFBundleDisplayName"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            names.add(value)
+    executable = payload.get("CFBundleExecutable")
+    if isinstance(executable, str) and executable:
+        executables.add(executable)
+
+
 def capture_identity(software: Software, rule: Rule | None) -> ResidualIdentity:
     names = {software.name, *software.identifiers}
     package_ids = set(software.identifiers) if software.sources & PACKAGE_SOURCES else set()
     executables = {path.name for path in software.paths if path.is_file() or path.is_symlink()}
     bundle_ids: set[str] = set()
+    owned_paths = {_absolute(path) for path in software.paths}
 
     if rule:
         names.update((rule.name, rule.slug, *rule.aliases))
         executables.update(rule.kill)
         package_ids.update(package for values in rule.packages.values() for package in values)
+        for pattern in rule.path_patterns:
+            owned_paths.update(
+                _absolute(path)
+                for path in expand_pattern(pattern)
+                if path.exists() or path.is_symlink()
+            )
 
     for app in _bundle_paths(software, rule):
-        for info_path in (app / "Contents").rglob("Info.plist"):
+        main_payload = _read_bundle_info(app / "Contents/Info.plist")
+        if main_payload is None:
+            continue
+        main_bundle_id = _bundle_id(main_payload)
+        _add_bundle_metadata(main_payload, names, executables, bundle_ids)
+        if main_bundle_id is None:
+            continue
+        for relative, suffix in EMBEDDED_BUNDLE_ROOTS:
+            root = app / relative
             try:
-                payload = plistlib.loads(info_path.read_bytes())
-            except (OSError, plistlib.InvalidFileException):
+                children = list(root.iterdir())
+            except OSError:
                 continue
-            bundle_id = payload.get("CFBundleIdentifier")
-            if isinstance(bundle_id, str) and bundle_id:
-                bundle_ids.add(bundle_id)
-            for key in ("CFBundleName", "CFBundleDisplayName"):
-                value = payload.get(key)
-                if isinstance(value, str) and value:
-                    names.add(value)
-            executable = payload.get("CFBundleExecutable")
-            if isinstance(executable, str) and executable:
-                executables.add(executable)
+            for child in children:
+                if child.suffix.casefold() != suffix:
+                    continue
+                payload = _read_bundle_info(child / "Contents/Info.plist")
+                if payload is None:
+                    continue
+                bundle_id = _bundle_id(payload)
+                if bundle_id and _is_linked_bundle_id(bundle_id, main_bundle_id):
+                    _add_bundle_metadata(payload, names, executables, bundle_ids)
 
     return ResidualIdentity(
         frozenset(value for value in names if value),
@@ -246,6 +305,7 @@ def capture_identity(software: Software, rule: Rule | None) -> ResidualIdentity:
         frozenset(value for value in package_ids if value),
         frozenset(value for value in executables if value),
         frozenset(software.sources),
+        frozenset(owned_paths),
     )
 
 
@@ -327,6 +387,23 @@ def _contains_path(parent: Path, child: Path) -> bool:
     except ValueError:
         return False
     return parent != child
+
+
+def _exact_owned_path(path: Path, owned_paths: frozenset[Path]) -> bool:
+    path_key = _path_key(_absolute(path))
+    return any(path_key == _path_key(_absolute(owned)) for owned in owned_paths)
+
+
+def _symlink_target_is_owned(path: Path, owned_paths: frozenset[Path]) -> bool:
+    try:
+        raw_target = os.readlink(path)
+    except OSError:
+        return False
+    target = Path(raw_target)
+    if not target.is_absolute():
+        target = path.parent / target
+    target = _absolute(target)
+    return any(_same_or_below(target, _absolute(owned)) for owned in owned_paths)
 
 
 def _approved_roots(home: Path | None = None) -> tuple[Path, ...]:
@@ -498,8 +575,11 @@ class ResidualScanner:
         if "local-bin" in kinds:
             is_executable = stat.S_ISREG(metadata.st_mode) and bool(metadata.st_mode & 0o111)
             if name in identity.executables and (is_executable or stat.S_ISLNK(metadata.st_mode)):
-                second_signal = bool(identity.bundle_ids or identity.package_ids)
-                return f"executable {name}", second_signal or not _is_short(name)
+                if stat.S_ISLNK(metadata.st_mode):
+                    owned = _symlink_target_is_owned(path, identity.owned_paths)
+                else:
+                    owned = _exact_owned_path(path, identity.owned_paths)
+                return f"executable {name}", owned
             return None, False
 
         if "home" in kinds:

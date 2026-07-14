@@ -67,6 +67,144 @@ def test_capture_identity_reads_main_and_embedded_bundle_metadata(tmp_path: Path
     assert {"Poe", "Poe Helper"} <= identity.executables
 
 
+@pytest.mark.parametrize(
+    ("relative", "bundle_id"),
+    (
+        ("Contents/Frameworks/Example Helper.app", "com.vendor.example.helper"),
+        ("Contents/XPCServices/Example Service.xpc", "com.vendor.example.service"),
+        ("Contents/PlugIns/Example Extension.appex", "com.vendor.example-extension"),
+        ("Contents/Library/LoginItems/Example Login.app", "com.vendor.example_login"),
+    ),
+)
+def test_capture_identity_reads_only_supported_linked_direct_children(
+    tmp_path: Path,
+    relative: str,
+    bundle_id: str,
+) -> None:
+    app = tmp_path / "Example.app"
+    write_bundle(
+        app,
+        CFBundleIdentifier="com.vendor.example",
+        CFBundleName="Example",
+        CFBundleExecutable="Example",
+    )
+    embedded = app / relative
+    write_bundle(
+        embedded,
+        CFBundleIdentifier=bundle_id,
+        CFBundleName="Example Component",
+        CFBundleExecutable="Example Component",
+    )
+
+    identity = capture_identity(
+        Software("Example", {Source.APPLICATION}, {"Example"}, {app}),
+        None,
+    )
+
+    assert bundle_id in identity.bundle_ids
+    assert "Example Component" in identity.names
+    assert "Example Component" in identity.executables
+
+
+@pytest.mark.parametrize(
+    "relative",
+    (
+        "Contents/Frameworks/Sparkle.framework/Resources/Sparkle.app",
+        "Contents/Frameworks/Nested/Sentry.app",
+        "Contents/Resources/Sentry.bundle",
+    ),
+)
+def test_capture_identity_discards_foreign_nested_bundle_metadata(
+    tmp_path: Path,
+    relative: str,
+) -> None:
+    captured = []
+    for app_name in ("Alpha", "Beta"):
+        app = tmp_path / f"{app_name}.app"
+        write_bundle(
+            app,
+            CFBundleIdentifier=f"com.vendor.{app_name.casefold()}",
+            CFBundleName=app_name,
+            CFBundleExecutable=app_name,
+        )
+        foreign = app / relative
+        write_bundle(
+            foreign,
+            CFBundleIdentifier="org.sparkle-project.Sparkle",
+            CFBundleName="Sentry",
+            CFBundleExecutable="Sparkle",
+        )
+        captured.append(capture_identity(
+            Software(app_name, {Source.APPLICATION}, {app_name}, {app}),
+            None,
+        ))
+
+    for identity in captured:
+        assert "org.sparkle-project.Sparkle" not in identity.bundle_ids
+        assert "Sentry" not in identity.names
+        assert "Sparkle" not in identity.executables
+
+
+@pytest.mark.parametrize(
+    "relative",
+    (
+        "Contents/Frameworks/Sparkle.app",
+        "Contents/XPCServices/Sentry.xpc",
+        "Contents/PlugIns/Sentry.appex",
+        "Contents/Library/LoginItems/Sparkle.app",
+    ),
+)
+def test_capture_identity_discards_foreign_supported_direct_children(
+    tmp_path: Path,
+    relative: str,
+) -> None:
+    app = tmp_path / "Example.app"
+    write_bundle(
+        app,
+        CFBundleIdentifier="com.vendor.example",
+        CFBundleName="Example",
+        CFBundleExecutable="Example",
+    )
+    foreign = app / relative
+    write_bundle(
+        foreign,
+        CFBundleIdentifier="org.sparkle-project.Sparkle",
+        CFBundleName="Sentry",
+        CFBundleExecutable="Sparkle",
+    )
+
+    identity = capture_identity(
+        Software("Example", {Source.APPLICATION}, {"Example"}, {app}),
+        None,
+    )
+
+    assert identity.bundle_ids == frozenset({"com.vendor.example"})
+    assert "Sentry" not in identity.names
+    assert "Sparkle" not in identity.executables
+
+
+def test_capture_identity_records_existing_source_and_rule_owned_paths(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source-tool"
+    source.write_text("tool", encoding="utf-8")
+    concrete_rule_path = tmp_path / "rule-tool"
+    concrete_rule_path.write_text("tool", encoding="utf-8")
+    missing_rule_path = tmp_path / "missing-tool"
+    rule = Rule(
+        "example",
+        "Example",
+        remove=[str(concrete_rule_path), str(missing_rule_path)],
+    )
+
+    identity = capture_identity(
+        Software("Example", {Source.NPM}, {"example"}, {source}),
+        rule,
+    )
+
+    assert identity.owned_paths == frozenset({source.absolute(), concrete_rule_path.absolute()})
+
+
 @pytest.mark.parametrize("source", list(Source))
 def test_capture_identity_supports_every_source(source: Source) -> None:
     identity = capture_identity(Software("Example Tool", {source}, {"example-tool"}), None)
@@ -388,6 +526,115 @@ def test_short_exact_executable_match_is_review_only(tmp_path: Path) -> None:
 
     assert not scan.confirmed
     assert {item.path for item in scan.review_only} == {target}
+
+
+def test_unrelated_regular_local_bin_executable_is_review_only(tmp_path: Path) -> None:
+    target = tmp_path / ".local/bin/example"
+    target.parent.mkdir(parents=True)
+    target.write_text("unrelated", encoding="utf-8")
+    target.chmod(0o755)
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset({"example"}),
+        frozenset({"example"}),
+        frozenset({Source.APPLICATION, Source.NPM}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {target}
+
+
+def test_regular_local_bin_executable_requires_exact_owned_path(tmp_path: Path) -> None:
+    target = tmp_path / ".local/bin/example"
+    target.parent.mkdir(parents=True)
+    target.write_text("owned", encoding="utf-8")
+    target.chmod(0o755)
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset(),
+        frozenset({"example"}),
+        frozenset({"example"}),
+        frozenset({Source.NPM}),
+        frozenset({target.absolute()}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert {item.path for item in scan.confirmed} == {target}
+
+
+def test_local_bin_symlink_outside_owned_paths_is_review_only(tmp_path: Path) -> None:
+    owned_root = tmp_path / "owned-install"
+    owned_root.mkdir()
+    foreign = tmp_path / "foreign/example"
+    foreign.parent.mkdir()
+    foreign.write_text("foreign", encoding="utf-8")
+    target = tmp_path / ".local/bin/example"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(foreign)
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset({"example"}),
+        frozenset({"example"}),
+        frozenset({Source.APPLICATION, Source.NPM}),
+        frozenset({owned_root.absolute()}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {target}
+
+
+@pytest.mark.parametrize("remove_target", (False, True), ids=("existing", "dangling"))
+def test_local_bin_symlink_into_owned_root_is_confirmed(
+    tmp_path: Path,
+    remove_target: bool,
+) -> None:
+    owned_root = tmp_path / "owned-install"
+    executable = owned_root / "bin/example"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("owned", encoding="utf-8")
+    target = tmp_path / ".local/bin/example"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(executable)
+    if remove_target:
+        executable.unlink()
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset(),
+        frozenset({"example"}),
+        frozenset({"example"}),
+        frozenset({Source.NPM}),
+        frozenset({owned_root.absolute()}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert {item.path for item in scan.confirmed} == {target}
+
+
+def test_short_local_bin_name_is_confirmed_only_by_exact_ownership(tmp_path: Path) -> None:
+    target = tmp_path / ".local/bin/go"
+    target.parent.mkdir(parents=True)
+    target.write_text("owned", encoding="utf-8")
+    target.chmod(0o755)
+    identity = ResidualIdentity(
+        frozenset({"go"}),
+        frozenset(),
+        frozenset({"go"}),
+        frozenset({"go"}),
+        frozenset({Source.GO}),
+        frozenset({target.absolute()}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert {item.path for item in scan.confirmed} == {target}
 
 
 @pytest.mark.parametrize("name", (

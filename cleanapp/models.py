@@ -25,6 +25,7 @@ class ResidualIdentity:
     package_ids: frozenset[str]
     executables: frozenset[str]
     sources: frozenset[Source]
+    owned_paths: frozenset[Path] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
