@@ -102,6 +102,44 @@ def test_scan_discovers_seven_poe_groups_without_a_rule(tmp_path: Path) -> None:
     assert {candidate.path for candidate in scan.confirmed} == expected
 
 
+def test_merged_application_and_cask_identity_confirms_all_poe_groups(
+    tmp_path: Path,
+) -> None:
+    app = tmp_path / "Applications/Poe.app"
+    write_bundle(
+        app,
+        CFBundleIdentifier="com.quora.poe.electron",
+        CFBundleName="Poe",
+        CFBundleExecutable="Poe",
+    )
+    home = tmp_path / "home"
+    expected = set()
+    for relative, is_directory in POE_RELATIVE_PATHS:
+        path = home / relative
+        if is_directory:
+            path.mkdir(parents=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("poe", encoding="utf-8")
+        expected.add(path)
+    identity = capture_identity(
+        Software(
+            "Poe",
+            {Source.APPLICATION, Source.HOMEBREW_CASK},
+            {"Poe"},
+            {app},
+        ),
+        None,
+    )
+
+    scan = ResidualScanner(home=home, system_roots=()).scan(identity)
+
+    assert identity.package_ids == frozenset({"Poe"})
+    assert identity.bundle_ids == frozenset({"com.quora.poe.electron"})
+    assert {candidate.path for candidate in scan.confirmed} == expected
+    assert not scan.review_only
+
+
 def test_scan_never_enters_unmatched_chrome_directory(tmp_path: Path, monkeypatch) -> None:
     google = tmp_path / "Library/Application Support/Google"
     chrome = google / "Chrome/Default/IndexedDB"
@@ -280,8 +318,29 @@ def test_shared_cache_exclusions_apply_to_custom_xdg_root(
     assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
 
 
-def test_shared_homebrew_cache_is_excluded(tmp_path: Path) -> None:
-    target = tmp_path / "Library/Caches/Homebrew"
+@pytest.mark.parametrize(
+    "name",
+    ("Homebrew", "npm", "pnpm", "cargo", "go-build", "uv"),
+)
+def test_shared_user_library_caches_are_excluded(tmp_path: Path, name: str) -> None:
+    target = tmp_path / "Library/Caches" / name
+    target.mkdir(parents=True)
+    identity = ResidualIdentity(
+        frozenset({name}),
+        frozenset(),
+        frozenset({name}),
+        frozenset(),
+        frozenset({Source.HOMEBREW_FORMULA}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_shared_system_cache_is_excluded(tmp_path: Path) -> None:
+    system_cache = tmp_path / "Library/Caches"
+    target = system_cache / "Homebrew"
     target.mkdir(parents=True)
     identity = ResidualIdentity(
         frozenset({"Homebrew"}),
@@ -291,7 +350,10 @@ def test_shared_homebrew_cache_is_excluded(tmp_path: Path) -> None:
         frozenset({Source.HOMEBREW_FORMULA}),
     )
 
-    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+    scan = ResidualScanner(
+        home=tmp_path / "home",
+        system_roots=(system_cache,),
+    ).scan(identity)
 
     assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
 
@@ -410,6 +472,39 @@ def test_unreadable_root_is_reported_and_other_roots_continue(
     assert target in {item.path for item in scan.confirmed}
 
 
+def test_child_lstat_failure_marks_root_inaccessible_and_continues(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "Library/Preferences"
+    blocked = {root / "blocked-one", root / "blocked-two"}
+    target = root / "com.vendor.example.plist"
+    root.mkdir(parents=True)
+    for path in blocked:
+        path.write_text("blocked", encoding="utf-8")
+    target.write_text("ok", encoding="utf-8")
+    original = Path.lstat
+
+    def failing_lstat(path: Path):
+        if path in blocked:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", failing_lstat)
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert scan.inaccessible_roots.count(root) == 1
+    assert target in {item.path for item in scan.confirmed}
+
+
 def test_nonexistent_root_is_skipped_but_existing_file_root_is_reported(
     tmp_path: Path,
 ) -> None:
@@ -446,6 +541,63 @@ def test_group_containers_and_platform_managed_roots_are_review_only(
 
     assert not scan.confirmed
     assert {item.path for item in scan.review_only} == {group, extension}
+
+
+def test_xdg_collision_preserves_system_scope(tmp_path: Path, monkeypatch) -> None:
+    system_root = tmp_path / "Library/LaunchAgents"
+    target = system_root / "com.quora.poe.electron.plist"
+    target.parent.mkdir(parents=True)
+    target.write_text("label", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(system_root))
+
+    scan = ResidualScanner(
+        home=tmp_path / "home",
+        system_roots=(system_root,),
+    ).scan(poe_identity())
+
+    assert {item.path for item in scan.confirmed} == {target}
+    assert scan.confirmed[0].system_level is True
+
+
+def test_xdg_collision_preserves_platform_managed_review_only(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    extension_root = tmp_path / "Library/Extensions"
+    target = extension_root / "com.quora.poe.electron"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(extension_root))
+
+    scan = ResidualScanner(
+        home=tmp_path / "home",
+        system_roots=(extension_root,),
+    ).scan(poe_identity())
+
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {target}
+    assert scan.review_only[0].system_level is True
+
+
+def test_xdg_config_cache_collision_preserves_cache_exclusions(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    shared_root = tmp_path / "shared-root"
+    target = shared_root / "uv"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(shared_root))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(shared_root))
+    identity = ResidualIdentity(
+        frozenset({"uv"}),
+        frozenset(),
+        frozenset({"uv"}),
+        frozenset(),
+        frozenset({Source.UV}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
 
 
 def test_running_pids_match_exact_and_distinctive_substrings(monkeypatch, tmp_path: Path) -> None:
@@ -530,3 +682,18 @@ def test_approved_residual_path_preserves_excluded_and_managed_entries(
         tmp_path / "Library/Group Containers/com.vendor.example"
     )
     assert not is_approved_residual_path(Path("/Library/Extensions/example.kext"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    ("Homebrew", "npm", "pnpm", "cargo", "go-build", "uv"),
+)
+def test_approved_residual_path_rejects_shared_default_caches(
+    tmp_path: Path,
+    monkeypatch,
+    name: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    assert not is_approved_residual_path(tmp_path / "Library/Caches" / name)
+    assert not is_approved_residual_path(Path("/Library/Caches") / name)

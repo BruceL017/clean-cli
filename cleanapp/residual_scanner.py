@@ -162,10 +162,14 @@ def _human_basename(name: str) -> str:
     return normalized
 
 
-def _is_platform_managed(root: Path, kind: str) -> bool:
-    if kind.startswith("library:"):
-        return kind.removeprefix("library:") in PLATFORM_MANAGED_USER_ROOTS
-    if kind != "system":
+def _is_platform_managed(root: Path, kinds: frozenset[str]) -> bool:
+    if any(
+        kind.removeprefix("library:") in PLATFORM_MANAGED_USER_ROOTS
+        for kind in kinds
+        if kind.startswith("library:")
+    ):
+        return True
+    if "system" not in kinds:
         return False
     if root.name in PLATFORM_MANAGED_ROOT_NAMES:
         return True
@@ -185,13 +189,25 @@ def _is_short(value: str) -> bool:
     return len(_normalized_alphanumeric(value)) < 4
 
 
-def _is_excluded(path: Path, kind: str) -> bool:
-    if kind == "home":
-        return path.name in PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES
-    if kind == "xdg:XDG_CACHE_HOME":
-        return path.name in SHARED_CACHE_ENTRIES
-    if kind == "library:Caches":
-        return path.name in SHARED_LIBRARY_CACHE_ENTRIES
+def _is_cache_root(root: Path, kinds: frozenset[str]) -> bool:
+    return (
+        "xdg:XDG_CACHE_HOME" in kinds
+        or "library:Caches" in kinds
+        or ("system" in kinds and root.name == "Caches")
+    )
+
+
+def _is_excluded(path: Path, root: Path, kinds: frozenset[str]) -> bool:
+    if (
+        "home" in kinds
+        and path.name in PROTECTED_HOME_ENTRIES | SHARED_HOME_ENTRIES
+    ):
+        return True
+    if (
+        _is_cache_root(root, kinds)
+        and path.name in SHARED_CACHE_ENTRIES | SHARED_LIBRARY_CACHE_ENTRIES
+    ):
+        return True
     return False
 
 
@@ -233,18 +249,24 @@ def is_approved_residual_path(path: Path) -> bool:
         else home / XDG_ROOTS["XDG_CACHE_HOME"]
     )
     cache_root = Path(os.path.abspath(str(cache_root)))
-    if candidate.parent == cache_root and candidate.name in SHARED_CACHE_ENTRIES:
-        return False
+    default_cache_roots = {
+        cache_root,
+        home / "Library/Caches",
+        Path("/Library/Caches"),
+    }
     if (
-        candidate.parent == home / "Library/Caches"
-        and candidate.name in SHARED_LIBRARY_CACHE_ENTRIES
+        candidate.parent in default_cache_roots
+        and candidate.name in SHARED_CACHE_ENTRIES | SHARED_LIBRARY_CACHE_ENTRIES
     ):
         return False
     if candidate.parent.is_relative_to(home / "Library"):
         relative = str(candidate.parent.relative_to(home / "Library"))
         if relative in PLATFORM_MANAGED_USER_ROOTS:
             return False
-    if candidate.parent in SYSTEM_ROOTS and _is_platform_managed(candidate.parent, "system"):
+    if candidate.parent in SYSTEM_ROOTS and _is_platform_managed(
+        candidate.parent,
+        frozenset({"system"}),
+    ):
         return False
     return True
 
@@ -300,7 +322,7 @@ class ResidualScanner:
         self.home = home or Path.home()
         self.system_roots = SYSTEM_ROOTS if system_roots is None else system_roots
 
-    def _roots(self) -> tuple[tuple[Path, bool, str], ...]:
+    def _roots(self) -> tuple[tuple[Path, bool, frozenset[str]], ...]:
         roots: list[tuple[Path, bool, str]] = [
             (self.home / "Library" / relative, False, f"library:{relative}")
             for relative in USER_LIBRARY_ROOTS
@@ -315,33 +337,45 @@ class ResidualScanner:
         ))
         roots.extend((root, True, "system") for root in self.system_roots)
 
-        unique: list[tuple[Path, bool, str]] = []
-        seen: set[Path] = set()
-        for root in roots:
-            if root[0] not in seen:
-                seen.add(root[0])
-                unique.append(root)
-        return tuple(unique)
+        merged: dict[Path, tuple[bool, set[str]]] = {}
+        order: list[Path] = []
+        for root, system_level, kind in roots:
+            root = Path(os.path.abspath(os.path.expanduser(str(root))))
+            current = merged.get(root)
+            if current is None:
+                merged[root] = (system_level, {kind})
+                order.append(root)
+                continue
+            current_system_level, kinds = current
+            kinds.add(kind)
+            merged[root] = (current_system_level or system_level, kinds)
+        return tuple(
+            (root, merged[root][0], frozenset(merged[root][1]))
+            for root in order
+        )
 
     def scan(self, identity: ResidualIdentity) -> ResidualScan:
         result = ResidualScan()
-        for root, system_level, kind in self._roots():
+        for root, system_level, kinds in self._roots():
             try:
                 children = list(root.iterdir())
             except FileNotFoundError:
                 continue
             except OSError:
-                result.inaccessible_roots.append(root)
+                if root not in result.inaccessible_roots:
+                    result.inaccessible_roots.append(root)
                 continue
 
             for path in children:
-                if _is_excluded(path, kind):
+                if _is_excluded(path, root, kinds):
                     continue
                 try:
                     metadata = path.lstat()
                 except OSError:
+                    if root not in result.inaccessible_roots:
+                        result.inaccessible_roots.append(root)
                     continue
-                evidence, confirmed = self._match(path, metadata, kind, identity)
+                evidence, confirmed = self._match(path, metadata, kinds, identity)
                 if evidence is None:
                     continue
                 candidate = ResidualCandidate(
@@ -352,7 +386,7 @@ class ResidualScanner:
                     metadata.st_ino,
                     stat.S_IFMT(metadata.st_mode),
                 )
-                if confirmed and not _is_platform_managed(root, kind):
+                if confirmed and not _is_platform_managed(root, kinds):
                     result.confirmed.append(candidate)
                 else:
                     result.review_only.append(candidate)
@@ -382,21 +416,21 @@ class ResidualScanner:
         self,
         path: Path,
         metadata: os.stat_result,
-        kind: str,
+        kinds: frozenset[str],
         identity: ResidualIdentity,
     ) -> tuple[str | None, bool]:
         name = path.name
         package_names = identity.package_ids | frozenset(
             package_id.rsplit("/", 1)[-1] for package_id in identity.package_ids
         )
-        if kind == "local-bin":
+        if "local-bin" in kinds:
             is_executable = stat.S_ISREG(metadata.st_mode) and bool(metadata.st_mode & 0o111)
             if name in identity.executables and (is_executable or stat.S_ISLNK(metadata.st_mode)):
                 second_signal = bool(identity.bundle_ids or identity.package_ids)
                 return f"executable {name}", second_signal or not _is_short(name)
             return None, False
 
-        if kind == "home":
+        if "home" in kinds:
             if not name.startswith("."):
                 return None, False
             display_name = _human_basename(name)
@@ -411,11 +445,22 @@ class ResidualScanner:
             return bundle_evidence, True
 
         normalized_name = _human_basename(name)
-        if kind.startswith("xdg:") or kind.startswith("library:") or kind == "system":
+        if any(
+            kind.startswith("xdg:") or kind.startswith("library:") or kind == "system"
+            for kind in kinds
+        ):
             for package_id in identity.package_ids:
                 package_leaf = package_id.rsplit("/", 1)[-1]
                 if name in {package_id, package_leaf}:
-                    return f"package identifier {package_id}", not _is_short(name)
+                    app_name_with_bundle = bool(identity.bundle_ids) and any(
+                        normalized_name
+                        == unicodedata.normalize("NFC", identity_name).casefold()
+                        for identity_name in identity.names
+                    )
+                    return (
+                        f"package identifier {package_id}",
+                        app_name_with_bundle or not _is_short(name),
+                    )
 
         for identity_name in identity.names - package_names:
             if normalized_name == unicodedata.normalize("NFC", identity_name).casefold():
