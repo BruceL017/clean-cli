@@ -99,7 +99,8 @@ def test_scan_discovers_seven_poe_groups_without_a_rule(tmp_path: Path) -> None:
 
 
 def test_scan_never_enters_unmatched_chrome_directory(tmp_path: Path, monkeypatch) -> None:
-    chrome = tmp_path / "Library/Application Support/Google/Chrome/Default/IndexedDB"
+    google = tmp_path / "Library/Application Support/Google"
+    chrome = google / "Chrome/Default/IndexedDB"
     chrome.mkdir(parents=True)
     website_data = chrome / "https_poe.com_0.indexeddb.leveldb"
     website_data.mkdir()
@@ -114,7 +115,7 @@ def test_scan_never_enters_unmatched_chrome_directory(tmp_path: Path, monkeypatc
     scan = ResidualScanner(home=tmp_path, system_roots=()).scan(poe_identity())
     assert website_data.exists()
     assert not scan.confirmed
-    assert all("Google/Chrome" not in str(path) for path in visited)
+    assert all(path != google and google not in path.parents for path in visited)
 
 
 def test_custom_xdg_root_replaces_default(tmp_path: Path, monkeypatch) -> None:
@@ -132,3 +133,40 @@ def test_custom_xdg_root_replaces_default(tmp_path: Path, monkeypatch) -> None:
     )
     scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
     assert {item.path for item in scan.confirmed} == {custom / "example-tool"}
+
+
+def package_identity(package_id: str) -> ResidualIdentity:
+    return ResidualIdentity(
+        frozenset(),
+        frozenset(),
+        frozenset({package_id}),
+        frozenset(),
+        frozenset({Source.NPM}),
+    )
+
+
+def test_package_id_confirms_exact_raw_basename(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "config"
+    candidate = config / "example"
+    candidate.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(package_identity("example"))
+
+    assert {item.path for item in scan.confirmed} == {candidate}
+
+
+@pytest.mark.parametrize("non_exact_name", ("example.plist", "Example"))
+def test_package_id_rejects_non_exact_basename(
+    tmp_path: Path,
+    monkeypatch,
+    non_exact_name: str,
+) -> None:
+    config = tmp_path / "config"
+    candidate = config / non_exact_name
+    candidate.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(package_identity("example"))
+
+    assert candidate not in {item.path for item in scan.confirmed}

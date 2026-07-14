@@ -251,10 +251,7 @@ class ResidualScanner:
         if kind == "xdg" or kind.startswith("library:") or kind == "system":
             for package_id in identity.package_ids:
                 package_leaf = package_id.rsplit("/", 1)[-1]
-                if normalized_name in {
-                    unicodedata.normalize("NFC", package_id).casefold(),
-                    unicodedata.normalize("NFC", package_leaf).casefold(),
-                }:
+                if name in {package_id, package_leaf}:
                     return f"package identifier {package_id}", True
 
         for identity_name in identity.names:
