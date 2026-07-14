@@ -18,6 +18,33 @@ class Source(str, Enum):
     RULE = "Rule"
 
 
+@dataclass(frozen=True, slots=True)
+class ResidualIdentity:
+    names: frozenset[str]
+    bundle_ids: frozenset[str]
+    package_ids: frozenset[str]
+    executables: frozenset[str]
+    sources: frozenset[Source]
+
+
+@dataclass(frozen=True, slots=True)
+class ResidualCandidate:
+    path: Path
+    evidence: str
+    system_level: bool
+    device: int
+    inode: int
+    file_type: int
+
+
+@dataclass(slots=True)
+class ResidualScan:
+    confirmed: list[ResidualCandidate] = field(default_factory=list)
+    review_only: list[ResidualCandidate] = field(default_factory=list)
+    inaccessible_roots: list[Path] = field(default_factory=list)
+    running_pids: list[int] = field(default_factory=list)
+
+
 @dataclass(slots=True)
 class Software:
     name: str
