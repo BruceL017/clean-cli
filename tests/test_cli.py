@@ -133,6 +133,13 @@ def install_remove_harness(
             (name, primary, residual, verification, list(original_remaining))
         )
 
+    actual_prompt = cli.typer.prompt
+
+    def recording_prompt(text, *args, **kwargs):
+        if str(text).startswith("Delete ") and "confirmed residual paths" in str(text):
+            harness.events.append("residual prompt")
+        return actual_prompt(text, *args, **kwargs)
+
     monkeypatch.setattr(cli, "RuleEngine", FakeRuleEngine)
     monkeypatch.setattr(cli, "Analyzer", FakeAnalyzer)
     monkeypatch.setattr(cli, "Remover", FakeRemover)
@@ -142,6 +149,7 @@ def install_remove_harness(
     monkeypatch.setattr(cli, "show_result", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "show_residual_scan", fake_show_residual_scan, raising=False)
     monkeypatch.setattr(cli, "show_verification_result", fake_show_verification_result, raising=False)
+    monkeypatch.setattr(cli.typer, "prompt", recording_prompt)
     monkeypatch.setattr(cli, "configure_logging", lambda: None)
     monkeypatch.setattr(cli, "_scan", lambda: [harness.software])
     return harness
@@ -252,6 +260,7 @@ def test_real_remove_preserves_residuals_when_second_answer_is_not_y(
         "primary",
         "scan #2",
         "display scan #2",
+        "residual prompt",
         "scan #3",
         "renderer",
     ]
@@ -300,6 +309,7 @@ def test_real_remove_records_complete_order_and_final_renderer_arguments(
         "primary",
         "scan #2",
         "display scan #2",
+        "residual prompt",
         "residual deletion",
         "scan #3",
         "renderer",
