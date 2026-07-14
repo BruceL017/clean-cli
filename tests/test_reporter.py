@@ -96,22 +96,41 @@ def test_show_residual_scan_displays_unknown_when_measurement_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     candidate_path = tmp_path / "candidate"
-    candidate_path.write_text("x", encoding="utf-8")
+    candidate_path.mkdir()
+    child = candidate_path / "data"
+    child.write_text("x", encoding="utf-8")
     scan = ResidualScan(
         confirmed=[residual_candidate(candidate_path, "exact package identity")],
     )
+    original_lstat = Path.lstat
 
-    def fail_measurement(paths: list[Path]) -> tuple[int, int, int]:
-        raise OSError("cannot measure")
+    def fail_child_lstat(path: Path) -> object:
+        if path == child:
+            raise PermissionError("cannot measure child")
+        return original_lstat(path)
 
-    monkeypatch.setattr("cleanapp.reporter.measure", fail_measurement)
+    monkeypatch.setattr(Path, "lstat", fail_child_lstat)
     console = Console(record=True, width=140)
     show_residual_scan(console, scan, "Residual scan #2")
     output = rendered(console)
 
     assert "unknown size, unknown file/folder counts" in output
+    assert "0 B, 1 files, 1 folders" not in output
     assert str(candidate_path) in output
     assert "exact package identity" in output
+
+
+def test_show_residual_scan_preserves_brackets_in_inaccessible_path() -> None:
+    path = Path("/tmp/[name]")
+    console = Console(record=True, width=140)
+
+    show_residual_scan(
+        console,
+        ResidualScan(inaccessible_roots=[path]),
+        "Residual scan #2",
+    )
+
+    assert str(path) in rendered(console)
 
 
 def test_verification_success_requires_all_verified_dimensions_empty() -> None:
@@ -240,6 +259,29 @@ def test_verification_reports_primary_and_residual_failures_separately() -> None
     assert "Residual cleanup failures" in output
     assert "delete residual failed" in output
     assert SUCCESS not in output
+
+
+def test_verification_preserves_brackets_in_paths_and_failures() -> None:
+    inaccessible = Path("/tmp/[inaccessible]")
+    original = Path("/tmp/[original]")
+    primary = CleanupResult("Example", False, failures=["failed [detail]"])
+    residual = CleanupResult("Example", False, failures=["residual [detail]"])
+    console = Console(record=True, width=140)
+
+    show_verification_result(
+        console,
+        "Example",
+        primary,
+        residual,
+        ResidualScan(inaccessible_roots=[inaccessible]),
+        [original],
+    )
+    output = rendered(console)
+
+    assert str(inaccessible) in output
+    assert str(original) in output
+    assert "failed [detail]" in output
+    assert "residual [detail]" in output
 
 
 def test_verification_reports_manual_review_without_deletion_claim(tmp_path: Path) -> None:

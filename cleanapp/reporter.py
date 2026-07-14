@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import stat
 
 from rich.console import Console
 from rich.table import Table
 
-from .analyzer import measure, permission_limited
+from .analyzer import permission_limited
 from .models import Analysis, CleanupResult, ResidualCandidate, ResidualScan, Software
 
 
@@ -49,13 +51,36 @@ def show_preview(console: Console, analysis: Analysis, limit: int | None = 10) -
         console.print(f"\n[dim]... {len(analysis.paths) - limit} more (type 'all' to view all)[/]")
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _measure_candidate(path: Path) -> tuple[int, int, int]:
+    metadata = path.lstat()
+    if stat.S_ISLNK(metadata.st_mode) or stat.S_ISREG(metadata.st_mode):
+        return 1, 0, metadata.st_size
+    if not stat.S_ISDIR(metadata.st_mode):
+        return 0, 0, 0
+
+    files = total = 0
+    directories = 1
+    for root, dirs, names in os.walk(path, followlinks=False, onerror=_raise_walk_error):
+        directories += len(dirs)
+        for name in dirs:
+            Path(root, name).lstat()
+        for name in names:
+            files += 1
+            total += Path(root, name).lstat().st_size
+    return files, directories, total
+
+
 def _show_candidates(console: Console, candidates: list[ResidualCandidate]) -> None:
     if not candidates:
         console.print("[dim]None[/]")
         return
     for candidate in candidates:
         try:
-            files, directories, size = measure([candidate.path])
+            files, directories, size = _measure_candidate(candidate.path)
             measurement = f"{human_bytes(size)}, {files} files, {directories} folders"
         except OSError:
             measurement = "unknown size, unknown file/folder counts"
@@ -78,7 +103,7 @@ def show_residual_scan(console: Console, scan: ResidualScan, heading: str) -> No
     if not scan.inaccessible_roots:
         console.print("[dim]None[/]")
     for root in scan.inaccessible_roots:
-        console.print(f"- {root} — permission denied or unreadable")
+        console.print(f"- {root} — permission denied or unreadable", markup=False)
 
 
 def _show_paths(console: Console, paths: list[Path]) -> None:
@@ -86,7 +111,7 @@ def _show_paths(console: Console, paths: list[Path]) -> None:
         console.print("[dim]None[/]")
         return
     for path in paths:
-        console.print(f"- {path}")
+        console.print(f"- {path}", markup=False)
 
 
 def _show_failures(console: Console, failures: list[str]) -> None:
@@ -94,7 +119,7 @@ def _show_failures(console: Console, failures: list[str]) -> None:
         console.print("[dim]None[/]")
         return
     for failure in failures:
-        console.print(f"- {failure}")
+        console.print(f"- {failure}", markup=False)
 
 
 def show_verification_result(
