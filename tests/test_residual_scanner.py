@@ -170,3 +170,40 @@ def test_package_id_rejects_non_exact_basename(
     scan = ResidualScanner(home=tmp_path, system_roots=()).scan(package_identity("example"))
 
     assert candidate not in {item.path for item in scan.confirmed}
+
+
+def test_captured_package_id_does_not_bypass_exact_matching(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = tmp_path / "config"
+    non_exact = {config / "Example", config / "example.plist"}
+    for candidate in non_exact:
+        candidate.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    identity = capture_identity(
+        Software("Different Display", {Source.NPM}, {"example"}),
+        None,
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert non_exact.isdisjoint(item.path for item in scan.confirmed)
+
+
+def test_captured_scoped_package_confirms_exact_unscoped_leaf(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = tmp_path / "config"
+    candidate = config / "example"
+    candidate.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    identity = capture_identity(
+        Software("Different Display", {Source.NPM}, {"@vendor/example"}),
+        None,
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert {item.path for item in scan.confirmed} == {candidate}

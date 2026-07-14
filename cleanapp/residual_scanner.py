@@ -227,6 +227,9 @@ class ResidualScanner:
         identity: ResidualIdentity,
     ) -> tuple[str | None, bool]:
         name = path.name
+        package_names = identity.package_ids | frozenset(
+            package_id.rsplit("/", 1)[-1] for package_id in identity.package_ids
+        )
         if kind == "local-bin":
             is_executable = stat.S_ISREG(metadata.st_mode) and bool(metadata.st_mode & 0o111)
             if name in identity.executables and (is_executable or stat.S_ISLNK(metadata.st_mode)):
@@ -237,7 +240,7 @@ class ResidualScanner:
             if not name.startswith("."):
                 return None, False
             display_name = _human_basename(name)
-            for identity_name in identity.names:
+            for identity_name in identity.names - package_names:
                 if display_name == unicodedata.normalize("NFC", identity_name).casefold():
                     second_signal = bool(identity.bundle_ids or identity.package_ids)
                     return f"display name {identity_name}", second_signal and len(display_name) >= 3
@@ -254,7 +257,7 @@ class ResidualScanner:
                 if name in {package_id, package_leaf}:
                     return f"package identifier {package_id}", True
 
-        for identity_name in identity.names:
+        for identity_name in identity.names - package_names:
             if normalized_name == unicodedata.normalize("NFC", identity_name).casefold():
                 second_signal = bool(identity.bundle_ids or identity.package_ids)
                 return f"display name {identity_name}", second_signal
