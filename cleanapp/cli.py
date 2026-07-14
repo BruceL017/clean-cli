@@ -14,8 +14,15 @@ from . import __version__
 from .analyzer import Analyzer
 from .logging_config import configure_logging
 from .models import Software, Source
-from .reporter import show_preview, show_result, software_table
+from .reporter import (
+    show_preview,
+    show_residual_scan,
+    show_result,
+    show_verification_result,
+    software_table,
+)
 from .remover import Remover
+from .residual_scanner import ResidualScanner, capture_identity
 from .rule_engine import RuleEngine, normalize
 from .scanner import Scanner
 
@@ -58,18 +65,69 @@ def _select(items: list[Software]) -> Software:
 def _confirm_and_remove(software: Software, dry_run: bool) -> None:
     rules = RuleEngine().load()
     rule = RuleEngine.match(software, rules)
+    identity = capture_identity(software, rule)
     analysis = Analyzer().analyze(software, rule)
     show_preview(console, analysis)
     if len(analysis.paths) > 10 and typer.prompt("Type 'all' to view every path, or press Enter to continue", default="", show_default=False).casefold() == "all":
         show_preview(console, analysis, limit=None)
     if dry_run:
-        show_result(console, Remover().remove(analysis, dry_run=True))
+        primary_result = Remover().remove(analysis, dry_run=True)
+        current_scan = ResidualScanner().scan(identity)
+        primary_paths = {path.absolute() for path in analysis.paths}
+        current_scan.confirmed = [
+            item for item in current_scan.confirmed
+            if item.path.absolute() not in primary_paths
+        ]
+        current_scan.review_only = [
+            item for item in current_scan.review_only
+            if item.path.absolute() not in primary_paths
+        ]
+        show_result(console, primary_result)
+        show_residual_scan(
+            console,
+            current_scan,
+            "Currently detectable additional candidates",
+        )
+        console.print(
+            "Dry run only. Post-removal verification scan was not performed because no changes were made.",
+            soft_wrap=True,
+        )
         return
     answer = typer.prompt("Confirm deletion? (Y/N)", default="N", show_default=False)
     if answer.casefold() != "y":
         console.print("Cancelled. Nothing was changed.")
         raise typer.Abort()
-    show_result(console, Remover().remove(analysis))
+    remover = Remover()
+    primary_result = remover.remove(analysis)
+    scanner = ResidualScanner()
+    scan_two = scanner.scan(identity)
+    show_residual_scan(console, scan_two, "Residual scan #2")
+
+    residual_result = None
+    if scan_two.confirmed:
+        answer = typer.prompt(
+            f"Delete {len(scan_two.confirmed)} confirmed residual paths? (y/N)",
+            default="N",
+            show_default=False,
+        )
+        if answer.casefold() == "y":
+            residual_result = remover.remove_residuals(
+                software.name,
+                scan_two.confirmed,
+            )
+
+    verification = scanner.scan(identity)
+    original_remaining = [
+        path for path in analysis.paths if path.exists() or path.is_symlink()
+    ]
+    show_verification_result(
+        console,
+        software.name,
+        primary_result,
+        residual_result,
+        verification,
+        original_remaining,
+    )
 
 
 @app.callback(invoke_without_command=True)
