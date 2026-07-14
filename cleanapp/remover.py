@@ -3,12 +3,14 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import time
 
 import psutil
 
-from .models import Analysis, CleanupResult, Source
+from .models import Analysis, CleanupResult, ResidualCandidate, Source
+from .residual_scanner import is_approved_residual_path
 from .safety import UnsafePathError, validate_deletion
 
 log = logging.getLogger("cleanapp.remover")
@@ -45,6 +47,31 @@ class Remover:
             result.name, dry_run, result.deleted_files, result.deleted_directories, len(result.failures),
             len(result.remaining_paths), len(result.remaining_processes), result.duration_seconds,
         )
+        return result
+
+    def remove_residuals(self, name: str, candidates: list[ResidualCandidate]) -> CleanupResult:
+        started = time.monotonic()
+        result = CleanupResult(name, False)
+        for candidate in candidates:
+            try:
+                safe = validate_deletion(candidate.path)
+                if not is_approved_residual_path(safe):
+                    raise UnsafePathError(f"outside approved residual roots: {safe}")
+                current = safe.lstat()
+                identity = (current.st_dev, current.st_ino, stat.S_IFMT(current.st_mode))
+                previewed = (candidate.device, candidate.inode, candidate.file_type)
+                if identity != previewed:
+                    raise UnsafePathError(f"changed after preview: {safe}")
+            except (OSError, UnsafePathError) as exc:
+                result.failures.append(f"delete {candidate.path}: {exc}")
+                continue
+            self._remove_path(safe, result)
+        result.remaining_paths = [
+            candidate.path
+            for candidate in candidates
+            if candidate.path.exists() or candidate.path.is_symlink()
+        ]
+        result.duration_seconds = time.monotonic() - started
         return result
 
     @staticmethod
