@@ -74,6 +74,7 @@ def test_show_residual_scan_groups_candidates_with_measurement_and_status(
     console = Console(record=True, width=140)
     show_residual_scan(console, scan, "Residual scan #2")
     output = rendered(console)
+    unwrapped_output = output.replace("\n", "")
 
     assert "Residual scan #2" in output
     assert "Confirmed deletable" in output
@@ -87,8 +88,8 @@ def test_show_residual_scan_groups_candidates_with_measurement_and_status(
     assert "permission: limited" in output
     assert "bundle identifier com.vendor.app" in output
     assert "display name only" in output
-    assert str(tmp_path / "blocked") in output
-    assert "permission denied or unreadable" in output
+    assert str(tmp_path / "blocked") in unwrapped_output
+    assert "permission denied or unreadable" in unwrapped_output
 
 
 def test_show_residual_scan_displays_unknown_when_measurement_fails(
