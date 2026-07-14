@@ -3,7 +3,11 @@ from pathlib import Path
 import pytest
 
 from cleanapp.models import ResidualIdentity, Rule, Software, Source
-from cleanapp.residual_scanner import ResidualScanner, capture_identity
+from cleanapp.residual_scanner import (
+    ResidualScanner,
+    capture_identity,
+    is_approved_residual_path,
+)
 
 
 POE_RELATIVE_PATHS = (
@@ -207,3 +211,322 @@ def test_captured_scoped_package_confirms_exact_unscoped_leaf(
     scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
 
     assert {item.path for item in scan.confirmed} == {candidate}
+
+
+def test_short_go_name_is_review_only_and_home_go_is_not_deleted(tmp_path: Path) -> None:
+    target = tmp_path / ".go"
+    target.mkdir()
+    identity = ResidualIdentity(
+        frozenset({"go"}),
+        frozenset(),
+        frozenset(),
+        frozenset({"go"}),
+        frozenset({Source.GO}),
+    )
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {target}
+
+
+@pytest.mark.parametrize(("relative", "source"), (
+    (".cargo", Source.CARGO),
+    (".npm", Source.NPM),
+    (".pnpm-store", Source.PNPM),
+    (".rustup", Source.CARGO),
+    ("go", Source.GO),
+    (".cache/cargo", Source.CARGO),
+    (".cache/npm", Source.NPM),
+    (".cache/pnpm", Source.PNPM),
+    (".cache/uv", Source.UV),
+    (".cache/pip", Source.PIPX),
+    (".cache/go-build", Source.GO),
+))
+def test_shared_package_stores_are_excluded(
+    tmp_path: Path,
+    relative: str,
+    source: Source,
+) -> None:
+    target = tmp_path / relative
+    target.mkdir(parents=True)
+    identity = ResidualIdentity(
+        frozenset({target.name}),
+        frozenset(),
+        frozenset({target.name}),
+        frozenset({target.name}),
+        frozenset({source}),
+    )
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_shared_cache_exclusions_apply_to_custom_xdg_root(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    cache = tmp_path / "custom-cache"
+    target = cache / "uv"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    identity = ResidualIdentity(
+        frozenset({"uv"}),
+        frozenset(),
+        frozenset({"uv"}),
+        frozenset({"uv"}),
+        frozenset({Source.UV}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_shared_homebrew_cache_is_excluded(tmp_path: Path) -> None:
+    target = tmp_path / "Library/Caches/Homebrew"
+    target.mkdir(parents=True)
+    identity = ResidualIdentity(
+        frozenset({"Homebrew"}),
+        frozenset(),
+        frozenset({"Homebrew"}),
+        frozenset(),
+        frozenset({Source.HOMEBREW_FORMULA}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_short_exact_package_match_is_review_only(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "config"
+    target = config / "go"
+    target.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(package_identity("go"))
+
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {target}
+
+
+def test_short_exact_executable_match_is_review_only(tmp_path: Path) -> None:
+    target = tmp_path / ".local/bin/go"
+    target.parent.mkdir(parents=True)
+    target.write_text("binary", encoding="utf-8")
+    target.chmod(0o755)
+    identity = ResidualIdentity(
+        frozenset({"go"}),
+        frozenset(),
+        frozenset(),
+        frozenset({"go"}),
+        frozenset({Source.GO}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {target}
+
+
+@pytest.mark.parametrize("name", (
+    ".zshrc", ".bashrc", ".bash_profile", ".profile", ".gitconfig",
+    ".ssh", ".gnupg", ".aws", ".kube",
+))
+def test_protected_home_entries_are_excluded(tmp_path: Path, name: str) -> None:
+    target = tmp_path / name
+    target.mkdir()
+    identity = ResidualIdentity(
+        frozenset({name.removeprefix(".").removesuffix("rc")}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert target not in {item.path for item in (*scan.confirmed, *scan.review_only)}
+
+
+def test_parent_candidate_collapses_child_candidate(tmp_path: Path) -> None:
+    parent = tmp_path / "Library/Application Support/Example"
+    child_root = parent / "nested-root"
+    child = child_root / "com.vendor.example"
+    child.mkdir(parents=True)
+    scanner = ResidualScanner(home=tmp_path, system_roots=(child_root,))
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+    scan = scanner.scan(identity)
+    assert {item.path for item in scan.confirmed} == {parent}
+
+
+def test_system_candidate_is_marked_admin_scoped(tmp_path: Path) -> None:
+    system_root = tmp_path / "Library/LaunchAgents"
+    target = system_root / "com.vendor.example.plist"
+    target.parent.mkdir(parents=True)
+    target.write_text("label", encoding="utf-8")
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+    scan = ResidualScanner(home=tmp_path / "home", system_roots=(system_root,)).scan(identity)
+    assert scan.confirmed[0].system_level is True
+
+
+def test_unreadable_root_is_reported_and_other_roots_continue(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    blocked = tmp_path / "Library/Caches"
+    readable = tmp_path / "Library/Preferences"
+    blocked.mkdir(parents=True)
+    target = readable / "com.vendor.example.plist"
+    target.parent.mkdir(parents=True)
+    target.write_text("ok", encoding="utf-8")
+    original = Path.iterdir
+
+    def failing_iterdir(path: Path):
+        if path == blocked:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+    assert blocked in scan.inaccessible_roots
+    assert target in {item.path for item in scan.confirmed}
+
+
+def test_nonexistent_root_is_skipped_but_existing_file_root_is_reported(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "missing"
+    not_directory = tmp_path / "not-directory"
+    not_directory.write_text("file", encoding="utf-8")
+
+    scan = ResidualScanner(
+        home=tmp_path / "home",
+        system_roots=(missing, not_directory),
+    ).scan(poe_identity())
+
+    assert missing not in scan.inaccessible_roots
+    assert not_directory in scan.inaccessible_roots
+
+
+def test_group_containers_and_platform_managed_roots_are_review_only(
+    tmp_path: Path,
+) -> None:
+    group = tmp_path / "Library/Group Containers/com.vendor.example"
+    extension_root = tmp_path / "Library/Extensions"
+    extension = extension_root / "com.vendor.example"
+    group.mkdir(parents=True)
+    extension.mkdir(parents=True)
+    identity = ResidualIdentity(
+        frozenset({"Example"}),
+        frozenset({"com.vendor.example"}),
+        frozenset(),
+        frozenset(),
+        frozenset({Source.APPLICATION}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=(extension_root,)).scan(identity)
+
+    assert not scan.confirmed
+    assert {item.path for item in scan.review_only} == {group, extension}
+
+
+def test_running_pids_match_exact_and_distinctive_substrings(monkeypatch, tmp_path: Path) -> None:
+    class FakeProcess:
+        def __init__(self, pid: int, name: str, cmdline: list[str]) -> None:
+            self.info = {"pid": pid, "name": name, "cmdline": cmdline}
+
+    processes = (
+        FakeProcess(101, "EXAMPLE TOOL", ["/Applications/Example Tool.app/Example Tool"]),
+        FakeProcess(102, "python3", ["python3", "/opt/example-tool-helper"]),
+        FakeProcess(103, "googlechrome", ["/Applications/Google Chrome.app/Google Chrome"]),
+        FakeProcess(104, "go", ["/usr/local/bin/go"]),
+        FakeProcess(105, "python3", ["python3", "script.py", "/opt/example-tool"]),
+    )
+    monkeypatch.setattr("cleanapp.residual_scanner.psutil.process_iter", lambda _: processes)
+    identity = ResidualIdentity(
+        frozenset({"Example Tool", "go"}),
+        frozenset(),
+        frozenset(),
+        frozenset({"Example Tool"}),
+        frozenset({Source.APPLICATION}),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+
+    assert scan.running_pids == [101, 102, 104]
+
+
+def test_running_pids_ignore_inaccessible_processes(monkeypatch, tmp_path: Path) -> None:
+    import psutil
+
+    class FailingProcess:
+        @property
+        def info(self):
+            raise psutil.AccessDenied(201)
+
+    monkeypatch.setattr(
+        "cleanapp.residual_scanner.psutil.process_iter",
+        lambda _: (FailingProcess(),),
+    )
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(poe_identity())
+
+    assert not scan.running_pids
+
+
+def test_approved_residual_path_requires_direct_child(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    xdg_root = tmp_path / "config"
+    direct_child = xdg_root / "example"
+    nested_child = direct_child / "nested"
+    root_symlink = tmp_path / "config-link"
+    nested_child.mkdir(parents=True)
+    root_symlink.symlink_to(xdg_root, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_root))
+
+    assert is_approved_residual_path(direct_child)
+    assert not is_approved_residual_path(xdg_root)
+    assert not is_approved_residual_path(nested_child)
+    assert not is_approved_residual_path(root_symlink / "example")
+    assert not is_approved_residual_path(tmp_path.parent / "unrelated/example")
+
+
+def test_approved_residual_path_preserves_excluded_and_managed_entries(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    cache = tmp_path / "custom-cache"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+
+    assert is_approved_residual_path(tmp_path / ".example")
+    assert not is_approved_residual_path(tmp_path / "Documents")
+    assert not is_approved_residual_path(tmp_path / ".ssh")
+    assert not is_approved_residual_path(tmp_path / ".cargo")
+    assert not is_approved_residual_path(cache / "uv")
+    assert not is_approved_residual_path(tmp_path / "Library/Caches/Homebrew")
+    assert not is_approved_residual_path(
+        tmp_path / "Library/Group Containers/com.vendor.example"
+    )
+    assert not is_approved_residual_path(Path("/Library/Extensions/example.kext"))
