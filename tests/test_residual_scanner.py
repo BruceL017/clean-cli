@@ -2,8 +2,29 @@ from pathlib import Path
 
 import pytest
 
-from cleanapp.models import Rule, Software, Source
-from cleanapp.residual_scanner import capture_identity
+from cleanapp.models import ResidualIdentity, Rule, Software, Source
+from cleanapp.residual_scanner import ResidualScanner, capture_identity
+
+
+POE_RELATIVE_PATHS = (
+    ("Library/Application Support/Poe", True),
+    ("Library/Caches/com.quora.poe.electron", True),
+    ("Library/Caches/com.quora.poe.electron.ShipIt", True),
+    ("Library/HTTPStorages/com.quora.poe.electron", True),
+    ("Library/Cookies/com.quora.poe.electron.binarycookies", False),
+    ("Library/Preferences/com.quora.poe.electron.plist", False),
+    ("Library/Preferences/ByHost/com.quora.poe.electron.ShipIt.TEST.plist", False),
+)
+
+
+def poe_identity() -> ResidualIdentity:
+    return ResidualIdentity(
+        frozenset({"Poe"}),
+        frozenset({"com.quora.poe.electron"}),
+        frozenset(),
+        frozenset({"Poe"}),
+        frozenset({Source.APPLICATION}),
+    )
 
 
 def write_bundle(path: Path, **values: str) -> None:
@@ -60,3 +81,54 @@ def test_capture_identity_includes_rule_metadata() -> None:
     assert {"Example Desktop", "Example", "example"} <= identity.names
     assert "example-helper" in identity.executables
     assert "@vendor/example" in identity.package_ids
+
+
+def test_scan_discovers_seven_poe_groups_without_a_rule(tmp_path: Path) -> None:
+    expected = set()
+    for relative, is_directory in POE_RELATIVE_PATHS:
+        path = tmp_path / relative
+        if is_directory:
+            path.mkdir(parents=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("poe", encoding="utf-8")
+        expected.add(path)
+
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(poe_identity())
+    assert {candidate.path for candidate in scan.confirmed} == expected
+
+
+def test_scan_never_enters_unmatched_chrome_directory(tmp_path: Path, monkeypatch) -> None:
+    chrome = tmp_path / "Library/Application Support/Google/Chrome/Default/IndexedDB"
+    chrome.mkdir(parents=True)
+    website_data = chrome / "https_poe.com_0.indexeddb.leveldb"
+    website_data.mkdir()
+    visited: list[Path] = []
+    original = Path.iterdir
+
+    def tracking_iterdir(path: Path):
+        visited.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", tracking_iterdir)
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(poe_identity())
+    assert website_data.exists()
+    assert not scan.confirmed
+    assert all("Google/Chrome" not in str(path) for path in visited)
+
+
+def test_custom_xdg_root_replaces_default(tmp_path: Path, monkeypatch) -> None:
+    custom = tmp_path / "custom-config"
+    default = tmp_path / ".config"
+    (custom / "example-tool").mkdir(parents=True)
+    (default / "example-tool").mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom))
+    identity = ResidualIdentity(
+        frozenset({"example-tool"}),
+        frozenset(),
+        frozenset({"example-tool"}),
+        frozenset(),
+        frozenset({Source.NPM}),
+    )
+    scan = ResidualScanner(home=tmp_path, system_roots=()).scan(identity)
+    assert {item.path for item in scan.confirmed} == {custom / "example-tool"}
