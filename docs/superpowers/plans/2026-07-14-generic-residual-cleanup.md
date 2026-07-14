@@ -130,6 +130,7 @@ class ResidualIdentity:
     package_ids: frozenset[str]
     executables: frozenset[str]
     sources: frozenset[Source]
+    owned_paths: frozenset[Path] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,28 +189,23 @@ def capture_identity(software: Software, rule: Rule | None) -> ResidualIdentity:
     package_ids = set(software.identifiers) if software.sources & PACKAGE_SOURCES else set()
     executables = {path.name for path in software.paths if path.is_file() or path.is_symlink()}
     bundle_ids: set[str] = set()
+    owned_paths = {path.absolute() for path in software.paths}
 
     if rule:
         names.update((rule.name, rule.slug, *rule.aliases))
         executables.update(rule.kill)
         package_ids.update(package for values in rule.packages.values() for package in values)
+        for pattern in rule.path_patterns:
+            owned_paths.update(
+                path.absolute()
+                for path in expand_pattern(pattern)
+                if path.exists() or path.is_symlink()
+            )
 
-    for app in _bundle_paths(software, rule):
-        for info_path in (app / "Contents").rglob("Info.plist"):
-            try:
-                payload = plistlib.loads(info_path.read_bytes())
-            except (OSError, plistlib.InvalidFileException):
-                continue
-            bundle_id = payload.get("CFBundleIdentifier")
-            if isinstance(bundle_id, str) and bundle_id:
-                bundle_ids.add(bundle_id)
-            for key in ("CFBundleName", "CFBundleDisplayName"):
-                value = payload.get(key)
-                if isinstance(value, str) and value:
-                    names.add(value)
-            executable = payload.get("CFBundleExecutable")
-            if isinstance(executable, str) and executable:
-                executables.add(executable)
+    # Read the main Contents/Info.plist directly. Enumerate only direct children
+    # of Contents/Frameworks (.app), XPCServices (.xpc), PlugIns (.appex), and
+    # Library/LoginItems (.app); retain embedded metadata only when its bundle ID
+    # equals or starts with the main bundle ID followed by `.`, `-`, or `_`.
 
     return ResidualIdentity(
         frozenset(value for value in names if value),
@@ -217,10 +213,11 @@ def capture_identity(software: Software, rule: Rule | None) -> ResidualIdentity:
         frozenset(value for value in package_ids if value),
         frozenset(value for value in executables if value),
         frozenset(software.sources),
+        frozenset(owned_paths),
     )
 ```
 
-The `rglob` is allowed only inside an already-known `.app` bundle during identity capture; it is never used on `$HOME` or a residual root.
+Do not recursively traverse an app bundle. Foreign framework/resource metadata such as shared Sparkle or Sentry identities is discarded. Capture absolute, non-resolved `Software.paths` and concrete existing rule-expanded paths in `owned_paths`; never add them to package IDs.
 
 - [ ] **Step 5: Verify GREEN and regressions**
 
@@ -365,7 +362,7 @@ XDG_ROOTS = {
 }
 ```
 
-`ResidualScanner._roots()` returns `(root, system_level, kind)` tuples for user Library roots, effective XDG roots, `~/.local/bin`, `$HOME` direct entries, and injected/default system roots. A custom XDG variable replaces, rather than supplements, its default.
+`ResidualScanner._roots()` tracks lexical/display roots separately from canonical physical roots for user Library roots, effective XDG roots, `~/.local/bin`, `$HOME` direct entries, and injected/default system roots. A custom XDG variable replaces, rather than supplements, its default. Merge kinds and system scope by case-insensitive physical identity, scan one display root per physical root, and reject roots resolving below `/System` or `/usr`.
 
 - [ ] **Step 4: Implement direct-child scanning and strong matching**
 
@@ -386,7 +383,7 @@ Human-name comparisons use `unicodedata.normalize("NFC", value).casefold()` and 
 - Exact bundle-ID basename and boundary suffixes are confirmed.
 - Exact full display name is confirmed only when `bundle_ids` or `package_ids` provides a second signal.
 - Exact package basename or unscoped package leaf is confirmed in approved XDG/application-data roots.
-- `~/.local/bin` confirms only executable files or symlinks whose basename exactly matches an executable identity.
+- `~/.local/bin` confirms a matching regular executable only for exact `owned_paths` equality, and confirms a matching symlink only when its non-strict lexical target is equal to or below an owned installation path. Other basename matches are review-only.
 - `$HOME` considers direct hidden entries only; it does not recurse.
 - `Group Containers`, `/Library/Extensions`, and other platform-managed extension roots are not confirmed in this task.
 
@@ -517,7 +514,7 @@ Add exact exclusions for protected shell/security entries and shared package roo
 
 ```python
 PROTECTED_HOME_ENTRIES = {
-    ".zshrc", ".bashrc", ".bash_profile", ".profile", ".gitconfig",
+    ".local", ".config", ".cache", ".zshrc", ".bashrc", ".bash_profile", ".profile", ".gitconfig",
     ".ssh", ".gnupg", ".aws", ".kube",
 }
 SHARED_HOME_ENTRIES = {".cargo", ".npm", ".pnpm-store", ".rustup", "go"}
@@ -531,11 +528,13 @@ Apply these rules:
 - Display-name-only and direct-home-dotfile matches are review-only without a bundle/package second signal.
 - `Group Containers` and platform-managed roots are review-only, never confirmed.
 - Protected and shared entries are excluded entirely.
+- HOME candidates equal to or containing any approved root are excluded with case-insensitive comparisons, including custom nested XDG roots.
+- Physical-root aliases inherit merged cache, platform-managed, and system-scope policy and cannot produce duplicate physical candidates.
 - A nonexistent approved root is skipped. Any other `OSError` while checking or enumerating an existing root appends that root to `inaccessible_roots` and scanning continues.
 - Collapse any candidate whose path is below an already-selected confirmed parent.
 - Populate `running_pids` by comparing process name and the first two command basenames to exact case-folded names/executables; substring matching is allowed only for normalized signals of length at least four.
 
-Implement `is_approved_residual_path()` by requiring a candidate to be a direct child of a currently approved root and never the root itself. Do not use `resolve()` on the candidate.
+Implement `is_approved_residual_path()` by requiring the configured lexical parent and canonical physical parent to match a currently approved root. Never resolve the final candidate entry; use `lstat()` so a candidate symlink is unlinked rather than followed.
 
 - [ ] **Step 4: Verify GREEN and full scanner regression**
 

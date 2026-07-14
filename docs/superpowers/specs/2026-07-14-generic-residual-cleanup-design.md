@@ -96,6 +96,7 @@ class ResidualIdentity:
     package_ids: frozenset[str]
     executables: frozenset[str]
     sources: frozenset[Source]
+    owned_paths: frozenset[Path] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,15 +171,19 @@ Identity must be captured before primary deletion.
 
 ### Applications and Homebrew casks
 
-For each `.app` path, read available `Info.plist` files and collect:
+For each `.app` path, read its main `Contents/Info.plist` directly and collect:
 
 - `CFBundleIdentifier`
 - `CFBundleName`
 - `CFBundleDisplayName`
 - `CFBundleExecutable`
-- bundle IDs for embedded helpers, XPC services, app extensions, and login items
+- bundle IDs for explicitly supported target-linked embedded helpers, XPC services, app extensions, and login items
 
 Bundle IDs remain byte-exact. Human-readable names may use Unicode normalization and case-insensitive comparison.
+
+Embedded metadata is limited to direct `.app` children of `Contents/Frameworks`, direct `.xpc` children of `Contents/XPCServices`, direct `.appex` children of `Contents/PlugIns`, and direct `.app` children of `Contents/Library/LoginItems`. An embedded bundle is captured only when its bundle ID equals the main bundle ID or begins with it followed by `.`, `-`, or `_`. Foreign framework and resource metadata, including shared Sparkle or Sentry identities, is discarded; identity capture never recursively traverses the app bundle.
+
+`owned_paths` stores absolute, non-resolved paths recorded by `Software` plus concrete existing paths expanded from the matched rule. These paths remain separate from package identifiers.
 
 ### Homebrew formula and cask
 
@@ -242,11 +247,15 @@ $XDG_STATE_HOME  or ~/.local/state
 
 Treat `~/.local/bin` as a separate user executable root. Only direct entries are considered, and the binary root is limited to executable files and symlinks associated with captured executable names.
 
+A matching regular executable is confirmed only when its exact absolute path is in `owned_paths`. A matching symlink is confirmed only when its non-strict lexical target is equal to or below an owned installation path; this remains provable after the target is removed and the link becomes dangling. All other executable-name matches are review-only.
+
 ### Home-directory direct entries
 
 The scanner may enumerate direct hidden children of `$HOME`, but never recurse from `$HOME`.
 
 An entry such as `~/.tool-name` or `~/.tool-namerc` is confirmed only with an exact, sufficiently distinctive name and a second identity signal. Short or generic names remain review-only.
+
+A direct HOME candidate is excluded if it equals or contains any approved root, using case-insensitive comparisons. This protects standard `.local`, `.config`, and `.cache` entries and custom nested roots such as `~/.vendor/config`.
 
 The following are never deleted as whole files or directories:
 
@@ -285,6 +294,8 @@ Shell configuration cleanup is outside this feature unless an exact installer-ow
 
 `/System` is never scanned or modified. Package receipts may be queried as metadata but are not directly deleted.
 
+Each lexical root is paired with its canonical physical root. Roots that resolve to the same case-insensitive physical identity are scanned once and merge their cache, platform-managed, and system-scope metadata. Roots resolving below `/System` or `/usr` are rejected. Deletion approval rechecks that the lexical candidate parent is configured and its canonical physical parent still equals the approved physical root; the final candidate entry itself is never resolved.
+
 System candidates require stronger evidence than user-level candidates. Lack of read permission makes a root unverified; lack of write permission marks a candidate as requiring administrator access. The feature never invokes `sudo` automatically.
 
 ## Candidate Classification
@@ -299,7 +310,7 @@ A path may enter the second `y/Y` deletion list when at least one strong ownersh
 - the path is a standard suffix of an exact bundle ID, such as `.plist`, `.savedState`, or `.binarycookies`;
 - a standard application-data root contains a direct child exactly equal to the full application name, and the target also has a bundle or exact package identity;
 - a launchd plist has an exact associated label and a target-linked program path;
-- an executable or symlink exactly matches a captured executable and points into the removed installation root.
+- a regular executable exactly matches a captured executable and its exact path is source-owned, or a matching symlink points into a captured owned installation root.
 
 ### Review only
 
@@ -339,7 +350,7 @@ Consequently, Chrome data such as `Google/Chrome/Default/IndexedDB/https_poe.com
 Every confirmed candidate must pass the existing protected-path validation and these additional checks:
 
 1. Use `lstat`; never follow a symlink to delete its destination.
-2. Confirm the candidate is still below an approved root and is not the root itself.
+2. Confirm the candidate's configured lexical parent and canonical physical parent still identify the same approved root and that the candidate is not that root or an ancestor of another approved root.
 3. Record device, inode, and file type during scan #2.
 4. Recheck device, inode, and file type immediately before deletion.
 5. Refuse deletion if the object changed after preview.
